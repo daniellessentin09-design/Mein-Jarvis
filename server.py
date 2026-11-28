@@ -2,7 +2,6 @@ import asyncio
 import base64
 import json
 import os
-import traceback
 import requests
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
@@ -79,7 +78,6 @@ async def gemini_live_proxy(websocket: WebSocket):
             model="gemini-2.5-flash-native-audio-preview-12-2025",
             config=config,
         ) as session:
-            # Aktiv begrüßen, sobald der Anruf angenommen wurde
             await session.send(
                 input="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Morgenanruf angenommen hat.",
                 end_of_turn=True,
@@ -106,6 +104,8 @@ async def gemini_live_proxy(websocket: WebSocket):
                             if part.inline_data and part.inline_data.data:
                                 b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
                                 await websocket.send_json({"audio": b64_audio})
+                    if server_content and server_content.turn_complete:
+                        await websocket.send_json({"turn_complete": True})
                     if server_content and server_content.interrupted:
                         await websocket.send_json({"interrupted": True})
 
@@ -177,6 +177,7 @@ async def web_app():
             let audioCtx;
             let nextPlayTime = 0;
             let activeSources = [];
+            let chunkCount = 0;
 
             function floatTo16BitPCM(float32Array) {
                 const buffer = new ArrayBuffer(float32Array.length * 2);
@@ -207,14 +208,23 @@ async def web_app():
                 return btoa(binary);
             }
 
-            function playPcm24k(base64Str) {
+            async function playPcm24k(base64Str) {
+                if (audioCtx.state === 'suspended') {
+                    await audioCtx.resume();
+                }
                 const binary = atob(base64Str);
-                const len = binary.length;
-                const bytes = new Uint8Array(len);
-                for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-                const int16 = new Int16Array(bytes.buffer);
-                const float32 = new Float32Array(int16.length);
-                for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
+                const evenLen = binary.length - (binary.length % 2);
+                if (evenLen === 0) return;
+
+                const bytes = new Uint8Array(evenLen);
+                for (let i = 0; i < evenLen; i++) bytes[i] = binary.charCodeAt(i);
+
+                const view = new DataView(bytes.buffer);
+                const sampleCount = evenLen / 2;
+                const float32 = new Float32Array(sampleCount);
+                for (let i = 0; i < sampleCount; i++) {
+                    float32[i] = view.getInt16(i * 2, true) / 32768.0;
+                }
 
                 const audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
                 audioBuffer.getChannelData(0).set(float32);
@@ -228,8 +238,12 @@ async def web_app():
                 source.start(nextPlayTime);
                 nextPlayTime += audioBuffer.duration;
                 activeSources.push(source);
+
                 source.onended = () => {
                     activeSources = activeSources.filter(s => s !== source);
+                    if (activeSources.length === 0) {
+                        document.getElementById('status').innerText = 'J.A.R.V.I.S. hört zu...';
+                    }
                 };
             }
 
@@ -240,15 +254,22 @@ async def web_app():
                     document.getElementById('btn').style.display = 'none';
                     statusEl.innerText = 'Verbinde mit J.A.R.V.I.S...';
 
-                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
                     await audioCtx.resume();
 
-                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    const stream = await navigator.mediaDevices.getUserMedia({
+                        audio: {
+                            echoCancellation: true,
+                            noiseSuppression: true,
+                            autoGainControl: true
+                        }
+                    });
+
                     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
                     const ws = new WebSocket(`${wsProto}//${location.host}/ws`);
 
                     ws.onopen = () => {
-                        statusEl.innerText = 'Verbunden – J.A.R.V.I.S. hört zu';
+                        statusEl.innerText = 'Verbunden – J.A.R.V.I.S. hört zu...';
                         const micSource = audioCtx.createMediaStreamSource(stream);
                         const processor = audioCtx.createScriptProcessor(4096, 1, 1);
                         processor.onaudioprocess = (e) => {
@@ -262,15 +283,18 @@ async def web_app():
                         processor.connect(audioCtx.destination);
                     };
 
-                    ws.onmessage = (event) => {
+                    ws.onmessage = async (event) => {
                         const data = JSON.parse(event.data);
                         if (data.audio) {
+                            chunkCount++;
                             statusEl.innerText = 'J.A.R.V.I.S. spricht...';
-                            playPcm24k(data.audio);
+                            debugEl.innerText = `Audio-Pakete: ${chunkCount} | Audio-Status: ${audioCtx.state}`;
+                            await playPcm24k(data.audio);
                         } else if (data.interrupted) {
                             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
                             activeSources = [];
                             nextPlayTime = 0;
+                            statusEl.innerText = 'J.A.R.V.I.S. hört zu...';
                         } else if (data.error) {
                             statusEl.innerText = 'Fehler';
                             debugEl.innerText = data.error;
