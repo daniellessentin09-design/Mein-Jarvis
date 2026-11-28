@@ -13,7 +13,7 @@ app = FastAPI()
 
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
 APP_URL = os.getenv("APP_URL", "").strip().rstrip("/")
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "").strip()
+GOOGLE_API_KEY = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 
 
 @app.get("/")
@@ -54,7 +54,7 @@ async def gemini_live_proxy(websocket: WebSocket):
     )
 
     config = types.LiveConnectConfig(
-        response_modalities=[types.LiveModality.AUDIO],
+        response_modalities=["AUDIO"],
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
