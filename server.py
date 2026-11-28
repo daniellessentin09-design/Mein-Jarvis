@@ -46,6 +46,11 @@ def web_app():
             api.AccessToken(lk_key, lk_secret)
             .with_identity("user")
             .with_grants(api.VideoGrants(room_join=True, room=room_name))
+            .with_room_config(
+                api.RoomConfiguration(
+                    agents=[api.RoomAgentDispatch(agent_name="jarvis-agent")]
+                )
+            )
             .to_jwt()
         )
 
