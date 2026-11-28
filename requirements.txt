@@ -1,7 +1,5 @@
 fastapi
 uvicorn
+websockets
 requests
-httpx
-livekit-agents
-livekit-plugins-google
-python-dotenv
+google-genai
