@@ -1,19 +1,79 @@
+import asyncio
 import os
 import time
 import traceback
+from contextlib import asynccontextmanager
 import requests
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from livekit import api
+from livekit import agents, api
+from livekit.agents import Agent, AgentSession, JobExecutorType, Worker, WorkerOptions
+from livekit.plugins import google
 
-app = FastAPI()
+load_dotenv()
 
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
 APP_URL = os.getenv("APP_URL", "").strip().rstrip("/")
 
+
+class JarvisAssistant(Agent):
+    def __init__(self) -> None:
+        super().__init__(
+            instructions=(
+                "Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
+                "Du rufst den Nutzer gerade morgens an, um ihn zu wecken. "
+                "Begrüße ihn freundlich mit 'Guten Morgen, Sir', gib ihm eine kurze motivierende Bemerkung "
+                "und frage ihn, wie sein Plan für heute aussieht. Halte deine Antworten kurz und gesprächig."
+            )
+        )
+
+
+async def entrypoint(ctx: agents.JobContext):
+    await ctx.connect()
+
+    session = AgentSession(
+        llm=google.beta.realtime.RealtimeModel(
+            model="gemini-2.5-flash-native-audio-preview-12-2025",
+            voice="Puck",
+        )
+    )
+
+    await session.start(room=ctx.room, agent=JarvisAssistant())
+
+    await session.generate_reply(
+        instructions="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Morgenanruf angenommen hat."
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    worker = Worker(
+        WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            agent_name="jarvis-agent",
+            job_executor_type=JobExecutorType.THREAD,
+            load_threshold=1.0,
+            num_idle_processes=0,
+            initialize_process_timeout=60.0,
+            port=0,
+        )
+    )
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        yield
+    finally:
+        await worker.aclose()
+        worker_task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
 @app.get("/")
 def health_check():
     return {"status": "J.A.R.V.I.S. Server ist online"}
+
 
 @app.get("/wake-up")
 def trigger_morning_call():
@@ -28,10 +88,11 @@ def trigger_morning_call():
             "Priority": "urgent",
             "Tags": "telephone_receiver",
             "Click": f"{APP_URL}/call",
-            "Actions": f"view, Abheben, {APP_URL}/call"
-        }
+            "Actions": f"view, Abheben, {APP_URL}/call",
+        },
     )
     return {"status": "Anruf-Signal an Handy gesendet"}
+
 
 @app.get("/call", response_class=HTMLResponse)
 async def web_app():
@@ -42,7 +103,6 @@ async def web_app():
 
         room_name = f"jarvis-{int(time.time())}"
 
-        # Agenten explizit über die LiveKit API in den Raum schicken
         lkapi = api.LiveKitAPI(lk_url, lk_key, lk_secret)
         try:
             await lkapi.room.create_room(api.CreateRoomRequest(name=room_name))
