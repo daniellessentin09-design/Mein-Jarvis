@@ -8,8 +8,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from livekit import agents, api
-from livekit.agents import Agent, AgentSession, JobExecutorType, WorkerOptions
-from livekit.agents.worker import Worker
+from livekit.agents import Agent, AgentServer, AgentSession, JobExecutorType, WorkerOptions
 from livekit.plugins import google
 
 load_dotenv()
@@ -49,7 +48,7 @@ async def entrypoint(ctx: agents.JobContext):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    worker = Worker(
+    worker = AgentServer.from_server_options(
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             agent_name="jarvis-agent",
