@@ -34,7 +34,7 @@ def trigger_morning_call():
     return {"status": "Anruf-Signal an Handy gesendet"}
 
 @app.get("/call", response_class=HTMLResponse)
-def web_app():
+async def web_app():
     try:
         lk_url = os.getenv("LIVEKIT_URL", "").strip()
         lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
@@ -42,15 +42,23 @@ def web_app():
 
         room_name = f"jarvis-{int(time.time())}"
 
+        # Agenten explizit über die LiveKit API in den Raum schicken
+        lkapi = api.LiveKitAPI(lk_url, lk_key, lk_secret)
+        try:
+            await lkapi.room.create_room(api.CreateRoomRequest(name=room_name))
+            await lkapi.agent_dispatch.create_dispatch(
+                api.CreateAgentDispatchRequest(
+                    agent_name="jarvis-agent",
+                    room=room_name,
+                )
+            )
+        finally:
+            await lkapi.aclose()
+
         token = (
             api.AccessToken(lk_key, lk_secret)
             .with_identity("user")
             .with_grants(api.VideoGrants(room_join=True, room=room_name))
-            .with_room_config(
-                api.RoomConfiguration(
-                    agents=[api.RoomAgentDispatch(agent_name="jarvis-agent")]
-                )
-            )
             .to_jwt()
         )
 
