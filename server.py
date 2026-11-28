@@ -1,4 +1,6 @@
 import os
+import time
+import traceback
 import requests
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -6,11 +8,18 @@ from livekit import api
 
 app = FastAPI()
 
-NTFY_TOPIC = os.getenv("NTFY_TOPIC")
-APP_URL = os.getenv("APP_URL")
+NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
+APP_URL = os.getenv("APP_URL", "").strip().rstrip("/")
+
+@app.get("/")
+def health_check():
+    return {"status": "J.A.R.V.I.S. Server ist online"}
 
 @app.get("/wake-up")
 def trigger_morning_call():
+    if not NTFY_TOPIC or not APP_URL:
+        return {"error": "NTFY_TOPIC oder APP_URL fehlt in den Environment Variables"}
+
     requests.post(
         f"https://ntfy.sh/{NTFY_TOPIC}",
         data="Eingehender Anruf von J.A.R.V.I.S. – Tippen zum Abheben.".encode("utf-8"),
@@ -26,52 +35,111 @@ def trigger_morning_call():
 
 @app.get("/call", response_class=HTMLResponse)
 def web_app():
-    token = api.AccessToken(
-        os.getenv("LIVEKIT_API_KEY"),
-        os.getenv("LIVEKIT_API_SECRET")
-    ).with_identity("user").with_grants(
-        api.VideoGrants(room_join=True, room="jarvis-morning")
-    ).to_jwt()
+    try:
+        lk_url = os.getenv("LIVEKIT_URL", "").strip()
+        lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
+        lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
 
-    lk_url = os.getenv("LIVEKIT_URL")
+        room_name = f"jarvis-{int(time.time())}"
 
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>J.A.R.V.I.S.</title>
-        <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
-        <style>
-            body {{ background: #050a14; color: #00d8ff; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
-            .orb {{ width: 150px; height: 150px; border-radius: 50%; background: radial-gradient(circle, #00d8ff, #003366); box-shadow: 0 0 40px #00d8ff; animation: pulse 2s infinite; }}
-            @keyframes pulse {{ 0% {{ transform: scale(0.95); }} 50% {{ transform: scale(1.05); }} 100% {{ transform: scale(0.95); }} }}
-            button {{ margin-top: 40px; padding: 15px 30px; font-size: 18px; background: #00d8ff; border: none; border-radius: 30px; font-weight: bold; cursor: pointer; }}
-        </style>
-    </head>
-    <body>
-        <div class="orb"></div>
-        <h2 id="status">Bereit zum Verbinden...</h2>
-        <button id="btn" onclick="connect()">Gespräch annehmen</button>
+        token = (
+            api.AccessToken(lk_key, lk_secret)
+            .with_identity("user")
+            .with_grants(api.VideoGrants(room_join=True, room=room_name))
+            .to_jwt()
+        )
 
-        <script>
-            async function connect() {{
-                document.getElementById('btn').style.display = 'none';
-                document.getElementById('status').innerText = 'Verbinde mit J.A.R.V.I.S...';
-                
-                const room = new LivekitClient.Room();
-                room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {{
-                    if (track.kind === 'audio') {{
-                        const element = track.attach();
-                        document.body.appendChild(element);
+        return f"""
+        <!DOCTYPE html>
+        <html lang="de">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>J.A.R.V.I.S.</title>
+            <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
+            <style>
+                body {{
+                    background: #050a14;
+                    color: #00d8ff;
+                    font-family: sans-serif;
+                    display: flex;
+                    flex-direction: column;
+                    align-items: center;
+                    justify-content: center;
+                    height: 100vh;
+                    margin: 0;
+                    text-align: center;
+                    padding: 20px;
+                }}
+                .orb {{
+                    width: 150px;
+                    height: 150px;
+                    border-radius: 50%;
+                    background: radial-gradient(circle, #00d8ff, #003366);
+                    box-shadow: 0 0 40px #00d8ff;
+                    animation: pulse 2s infinite;
+                }}
+                @keyframes pulse {{
+                    0% {{ transform: scale(0.95); }}
+                    50% {{ transform: scale(1.05); }}
+                    100% {{ transform: scale(0.95); }}
+                }}
+                button {{
+                    margin-top: 40px;
+                    padding: 15px 30px;
+                    font-size: 18px;
+                    background: #00d8ff;
+                    color: #050a14;
+                    border: none;
+                    border-radius: 30px;
+                    font-weight: bold;
+                    cursor: pointer;
+                }}
+                #debug {{ margin-top: 15px; font-size: 13px; color: #7aa2b8; max-width: 90%; }}
+            </style>
+        </head>
+        <body>
+            <div class="orb"></div>
+            <h2 id="status">Bereit zum Verbinden...</h2>
+            <button id="btn" onclick="connect()">Gespräch annehmen</button>
+            <div id="debug">Raum: {room_name}</div>
+
+            <script>
+                async function connect() {{
+                    const statusEl = document.getElementById('status');
+                    const debugEl = document.getElementById('debug');
+                    try {{
+                        document.getElementById('btn').style.display = 'none';
+                        statusEl.innerText = 'Verbinde mit LiveKit...';
+                        
+                        const room = new LivekitClient.Room();
+                        
+                        room.on(LivekitClient.RoomEvent.ParticipantConnected, (p) => {{
+                            debugEl.innerText = 'J.A.R.V.I.S. ist beigetreten (' + p.identity + ')';
+                        }});
+
+                        room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {{
+                            if (track.kind === 'audio') {{
+                                const element = track.attach();
+                                element.autoplay = true;
+                                document.body.appendChild(element);
+                                element.play().catch(e => debugEl.innerText = 'Audio-Blockade: ' + e);
+                                statusEl.innerText = 'J.A.R.V.I.S. spricht...';
+                            }}
+                        }});
+
+                        await room.connect('{lk_url}', '{token}');
+                        await room.startAudio();
+                        await room.localParticipant.setMicrophoneEnabled(true);
+                        statusEl.innerText = 'Verbunden – warte auf J.A.R.V.I.S...';
+                    }} catch (err) {{
+                        statusEl.innerText = 'Verbindungsfehler';
+                        debugEl.innerText = String(err);
                     }}
-                }});
-
-                await room.connect('{lk_url}', '{token}');
-                await room.localParticipant.setMicrophoneEnabled(true);
-                document.getElementById('status').innerText = 'J.A.R.V.I.S. hört zu...';
-            }}
-        </script>
-    </body>
-    </html>
-    """
+                }}
+            </script>
+        </body>
+        </html>
+        """
+    except Exception:
+        return HTMLResponse(f"<pre>{traceback.format_exc()}</pre>", status_code=500)
