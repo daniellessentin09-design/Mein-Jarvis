@@ -1,78 +1,24 @@
 import asyncio
+import base64
+import json
 import os
-import time
 import traceback
-from contextlib import asynccontextmanager
 import requests
-from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-from livekit import agents, api
-from livekit.agents import Agent, AgentServer, AgentSession, JobExecutorType, WorkerOptions
-from livekit.plugins import google
+from google import genai
+from google.genai import types
 
-load_dotenv()
+app = FastAPI()
 
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
 APP_URL = os.getenv("APP_URL", "").strip().rstrip("/")
-
-
-class JarvisAssistant(Agent):
-    def __init__(self) -> None:
-        super().__init__(
-            instructions=(
-                "Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
-                "Du rufst den Nutzer gerade morgens an, um ihn zu wecken. "
-                "Begrüße ihn freundlich mit 'Guten Morgen, Sir', gib ihm eine kurze motivierende Bemerkung "
-                "und frage ihn, wie sein Plan für heute aussieht. Halte deine Antworten kurz und gesprächig."
-            )
-        )
-
-
-async def entrypoint(ctx: agents.JobContext):
-    await ctx.connect()
-
-    session = AgentSession(
-        llm=google.beta.realtime.RealtimeModel(
-            model="gemini-2.5-flash-native-audio-preview-12-2025",
-            voice="Puck",
-        )
-    )
-
-    await session.start(room=ctx.room, agent=JarvisAssistant())
-
-    await session.generate_reply(
-        instructions="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Morgenanruf angenommen hat."
-    )
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    worker = AgentServer.from_server_options(
-        WorkerOptions(
-            entrypoint_fnc=entrypoint,
-            agent_name="jarvis-agent",
-            job_executor_type=JobExecutorType.THREAD,
-            load_threshold=1.0,
-            num_idle_processes=0,
-            initialize_process_timeout=60.0,
-            port=0,
-        )
-    )
-    worker_task = asyncio.create_task(worker.run())
-    try:
-        yield
-    finally:
-        await worker.aclose()
-        worker_task.cancel()
-
-
-app = FastAPI(lifespan=lifespan)
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "").strip()
 
 
 @app.get("/")
 def health_check():
-    return {"status": "J.A.R.V.I.S. Server ist online"}
+    return {"status": "J.A.R.V.I.S. Server ist online (Lightweight Live Mode)"}
 
 
 @app.get("/wake-up")
@@ -94,125 +40,252 @@ def trigger_morning_call():
     return {"status": "Anruf-Signal an Handy gesendet"}
 
 
+@app.websocket("/ws")
+async def gemini_live_proxy(websocket: WebSocket):
+    await websocket.accept()
+    if not GOOGLE_API_KEY:
+        await websocket.send_json({"error": "GOOGLE_API_KEY fehlt auf Render"})
+        await websocket.close()
+        return
+
+    client = genai.Client(
+        api_key=GOOGLE_API_KEY,
+        http_options={"api_version": "v1alpha"},
+    )
+
+    config = types.LiveConnectConfig(
+        response_modalities=[types.LiveModality.AUDIO],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
+            )
+        ),
+        system_instruction=types.Content(
+            parts=[
+                types.Part.from_text(
+                    text=(
+                        "Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
+                        "Du rufst den Nutzer gerade morgens an, um ihn zu wecken. "
+                        "Begrüße ihn freundlich mit 'Guten Morgen, Sir', gib ihm eine kurze motivierende Bemerkung "
+                        "und frage ihn, wie sein Plan für heute aussieht. Halte deine Antworten kurz und gesprächig."
+                    )
+                )
+            ]
+        ),
+    )
+
+    try:
+        async with client.aio.live.connect(
+            model="gemini-2.5-flash-native-audio-preview-12-2025",
+            config=config,
+        ) as session:
+            # Aktiv begrüßen, sobald der Anruf angenommen wurde
+            await session.send(
+                input="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Morgenanruf angenommen hat.",
+                end_of_turn=True,
+            )
+
+            async def browser_to_gemini():
+                try:
+                    while True:
+                        msg = await websocket.receive_text()
+                        data = json.loads(msg)
+                        if "audio" in data:
+                            pcm_bytes = base64.b64decode(data["audio"])
+                            await session.send(
+                                input={"data": pcm_bytes, "mime_type": "audio/pcm;rate=16000"}
+                            )
+                except WebSocketDisconnect:
+                    pass
+
+            async def gemini_to_browser():
+                async for response in session.receive():
+                    server_content = response.server_content
+                    if server_content and server_content.model_turn:
+                        for part in server_content.model_turn.parts:
+                            if part.inline_data and part.inline_data.data:
+                                b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
+                                await websocket.send_json({"audio": b64_audio})
+                    if server_content and server_content.interrupted:
+                        await websocket.send_json({"interrupted": True})
+
+            await asyncio.gather(browser_to_gemini(), gemini_to_browser())
+    except Exception as e:
+        try:
+            await websocket.send_json({"error": f"{type(e).__name__}: {e}"})
+        except Exception:
+            pass
+
+
 @app.get("/call", response_class=HTMLResponse)
 async def web_app():
-    try:
-        lk_url = os.getenv("LIVEKIT_URL", "").strip()
-        lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
-        lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
+    return """
+    <!DOCTYPE html>
+    <html lang="de">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>J.A.R.V.I.S.</title>
+        <style>
+            body {
+                background: #050a14;
+                color: #00d8ff;
+                font-family: sans-serif;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                height: 100vh;
+                margin: 0;
+                text-align: center;
+                padding: 20px;
+            }
+            .orb {
+                width: 150px;
+                height: 150px;
+                border-radius: 50%;
+                background: radial-gradient(circle, #00d8ff, #003366);
+                box-shadow: 0 0 40px #00d8ff;
+                animation: pulse 2s infinite;
+            }
+            @keyframes pulse {
+                0% { transform: scale(0.95); }
+                50% { transform: scale(1.05); }
+                100% { transform: scale(0.95); }
+            }
+            button {
+                margin-top: 40px;
+                padding: 15px 30px;
+                font-size: 18px;
+                background: #00d8ff;
+                color: #050a14;
+                border: none;
+                border-radius: 30px;
+                font-weight: bold;
+                cursor: pointer;
+            }
+            #debug { margin-top: 15px; font-size: 13px; color: #7aa2b8; max-width: 90%; }
+        </style>
+    </head>
+    <body>
+        <div class="orb"></div>
+        <h2 id="status">Bereit zum Verbinden...</h2>
+        <button id="btn" onclick="startCall()">Gespräch annehmen</button>
+        <div id="debug"></div>
 
-        room_name = f"jarvis-{int(time.time())}"
+        <script>
+            let audioCtx;
+            let nextPlayTime = 0;
+            let activeSources = [];
 
-        lkapi = api.LiveKitAPI(lk_url, lk_key, lk_secret)
-        try:
-            await lkapi.room.create_room(api.CreateRoomRequest(name=room_name))
-            await lkapi.agent_dispatch.create_dispatch(
-                api.CreateAgentDispatchRequest(
-                    agent_name="jarvis-agent",
-                    room=room_name,
-                )
-            )
-        finally:
-            await lkapi.aclose()
+            function floatTo16BitPCM(float32Array) {
+                const buffer = new ArrayBuffer(float32Array.length * 2);
+                const view = new DataView(buffer);
+                for (let i = 0; i < float32Array.length; i++) {
+                    let s = Math.max(-1, Math.min(1, float32Array[i]));
+                    view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+                }
+                return new Uint8Array(buffer);
+            }
 
-        token = (
-            api.AccessToken(lk_key, lk_secret)
-            .with_identity("user")
-            .with_grants(api.VideoGrants(room_join=True, room=room_name))
-            .to_jwt()
-        )
+            function downsample(buffer, inRate, outRate) {
+                if (inRate === outRate) return buffer;
+                const ratio = inRate / outRate;
+                const newLen = Math.round(buffer.length / ratio);
+                const result = new Float32Array(newLen);
+                for (let i = 0; i < newLen; i++) {
+                    result[i] = buffer[Math.round(i * ratio)];
+                }
+                return result;
+            }
 
-        return f"""
-        <!DOCTYPE html>
-        <html lang="de">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>J.A.R.V.I.S.</title>
-            <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
-            <style>
-                body {{
-                    background: #050a14;
-                    color: #00d8ff;
-                    font-family: sans-serif;
-                    display: flex;
-                    flex-direction: column;
-                    align-items: center;
-                    justify-content: center;
-                    height: 100vh;
-                    margin: 0;
-                    text-align: center;
-                    padding: 20px;
-                }}
-                .orb {{
-                    width: 150px;
-                    height: 150px;
-                    border-radius: 50%;
-                    background: radial-gradient(circle, #00d8ff, #003366);
-                    box-shadow: 0 0 40px #00d8ff;
-                    animation: pulse 2s infinite;
-                }}
-                @keyframes pulse {{
-                    0% {{ transform: scale(0.95); }}
-                    50% {{ transform: scale(1.05); }}
-                    100% {{ transform: scale(0.95); }}
-                }}
-                button {{
-                    margin-top: 40px;
-                    padding: 15px 30px;
-                    font-size: 18px;
-                    background: #00d8ff;
-                    color: #050a14;
-                    border: none;
-                    border-radius: 30px;
-                    font-weight: bold;
-                    cursor: pointer;
-                }}
-                #debug {{ margin-top: 15px; font-size: 13px; color: #7aa2b8; max-width: 90%; }}
-            </style>
-        </head>
-        <body>
-            <div class="orb"></div>
-            <h2 id="status">Bereit zum Verbinden...</h2>
-            <button id="btn" onclick="connect()">Gespräch annehmen</button>
-            <div id="debug">Raum: {room_name}</div>
+            function uint8ToBase64(bytes) {
+                let binary = '';
+                for (let i = 0; i < bytes.byteLength; i++) {
+                    binary += String.fromCharCode(bytes[i]);
+                }
+                return btoa(binary);
+            }
 
-            <script>
-                async function connect() {{
-                    const statusEl = document.getElementById('status');
-                    const debugEl = document.getElementById('debug');
-                    try {{
-                        document.getElementById('btn').style.display = 'none';
-                        statusEl.innerText = 'Verbinde mit LiveKit...';
-                        
-                        const room = new LivekitClient.Room();
-                        
-                        room.on(LivekitClient.RoomEvent.ParticipantConnected, (p) => {{
-                            debugEl.innerText = 'J.A.R.V.I.S. ist beigetreten (' + p.identity + ')';
-                        }});
+            function playPcm24k(base64Str) {
+                const binary = atob(base64Str);
+                const len = binary.length;
+                const bytes = new Uint8Array(len);
+                for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+                const int16 = new Int16Array(bytes.buffer);
+                const float32 = new Float32Array(int16.length);
+                for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
 
-                        room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {{
-                            if (track.kind === 'audio') {{
-                                const element = track.attach();
-                                element.autoplay = true;
-                                document.body.appendChild(element);
-                                element.play().catch(e => debugEl.innerText = 'Audio-Blockade: ' + e);
-                                statusEl.innerText = 'J.A.R.V.I.S. spricht...';
-                            }}
-                        }});
+                const audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
+                audioBuffer.getChannelData(0).set(float32);
 
-                        await room.connect('{lk_url}', '{token}');
-                        await room.startAudio();
-                        await room.localParticipant.setMicrophoneEnabled(true);
-                        statusEl.innerText = 'Verbunden – warte auf J.A.R.V.I.S...';
-                    }} catch (err) {{
-                        statusEl.innerText = 'Verbindungsfehler';
-                        debugEl.innerText = String(err);
-                    }}
-                }}
-            </script>
-        </body>
-        </html>
-        """
-    except Exception:
-        return HTMLResponse(f"<pre>{traceback.format_exc()}</pre>", status_code=500)
+                const source = audioCtx.createBufferSource();
+                source.buffer = audioBuffer;
+                source.connect(audioCtx.destination);
+
+                const now = audioCtx.currentTime;
+                if (nextPlayTime < now) nextPlayTime = now;
+                source.start(nextPlayTime);
+                nextPlayTime += audioBuffer.duration;
+                activeSources.push(source);
+                source.onended = () => {
+                    activeSources = activeSources.filter(s => s !== source);
+                };
+            }
+
+            async function startCall() {
+                const statusEl = document.getElementById('status');
+                const debugEl = document.getElementById('debug');
+                try {
+                    document.getElementById('btn').style.display = 'none';
+                    statusEl.innerText = 'Verbinde mit J.A.R.V.I.S...';
+
+                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                    await audioCtx.resume();
+
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+                    const ws = new WebSocket(`${wsProto}//${location.host}/ws`);
+
+                    ws.onopen = () => {
+                        statusEl.innerText = 'Verbunden – J.A.R.V.I.S. hört zu';
+                        const micSource = audioCtx.createMediaStreamSource(stream);
+                        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+                        processor.onaudioprocess = (e) => {
+                            if (ws.readyState !== WebSocket.OPEN) return;
+                            const input = e.inputBuffer.getChannelData(0);
+                            const down = downsample(input, audioCtx.sampleRate, 16000);
+                            const pcm16 = floatTo16BitPCM(down);
+                            ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
+                        };
+                        micSource.connect(processor);
+                        processor.connect(audioCtx.destination);
+                    };
+
+                    ws.onmessage = (event) => {
+                        const data = JSON.parse(event.data);
+                        if (data.audio) {
+                            statusEl.innerText = 'J.A.R.V.I.S. spricht...';
+                            playPcm24k(data.audio);
+                        } else if (data.interrupted) {
+                            activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
+                            activeSources = [];
+                            nextPlayTime = 0;
+                        } else if (data.error) {
+                            statusEl.innerText = 'Fehler';
+                            debugEl.innerText = data.error;
+                        }
+                    };
+
+                    ws.onclose = () => {
+                        statusEl.innerText = 'Verbindung getrennt';
+                    };
+                } catch (err) {
+                    statusEl.innerText = 'Mikrofon-/Verbindungsfehler';
+                    debugEl.innerText = String(err);
+                }
+            }
+        </script>
+    </body>
+    </html>
+    """
