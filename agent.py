@@ -34,4 +34,11 @@ async def entrypoint(ctx: agents.JobContext):
     )
 
 if __name__ == "__main__":
-    agents.cli.run_app(agents.WorkerOptions(entrypoint_fnc=entrypoint))
+    agents.cli.run_app(
+        agents.WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            load_threshold=1.0,
+            num_idle_processes=0,
+            initialize_process_timeout=60.0,
+        )
+    )
