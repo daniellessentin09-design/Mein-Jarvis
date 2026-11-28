@@ -78,9 +78,16 @@ async def gemini_live_proxy(websocket: WebSocket):
             model="gemini-2.5-flash-native-audio-preview-12-2025",
             config=config,
         ) as session:
-            await session.send(
-                input="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Morgenanruf angenommen hat.",
-                end_of_turn=True,
+            await session.send_client_content(
+                turns=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Morgenanruf angenommen hat."
+                        )
+                    ],
+                ),
+                turn_complete=True,
             )
 
             async def browser_to_gemini():
@@ -88,28 +95,45 @@ async def gemini_live_proxy(websocket: WebSocket):
                     while True:
                         msg = await websocket.receive_text()
                         data = json.loads(msg)
+                        if data.get("type") == "ping":
+                            await websocket.send_json({"type": "pong"})
+                            continue
                         if "audio" in data:
                             pcm_bytes = base64.b64decode(data["audio"])
-                            await session.send(
-                                input={"data": pcm_bytes, "mime_type": "audio/pcm;rate=16000"}
+                            await session.send_realtime_input(
+                                audio=types.Blob(
+                                    data=pcm_bytes,
+                                    mime_type="audio/pcm;rate=16000",
+                                )
                             )
                 except WebSocketDisconnect:
                     pass
 
             async def gemini_to_browser():
-                async for response in session.receive():
-                    server_content = response.server_content
-                    if server_content and server_content.model_turn:
-                        for part in server_content.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
-                                await websocket.send_json({"audio": b64_audio})
-                    if server_content and server_content.turn_complete:
-                        await websocket.send_json({"turn_complete": True})
-                    if server_content and server_content.interrupted:
-                        await websocket.send_json({"interrupted": True})
+                while True:
+                    async for response in session.receive():
+                        server_content = response.server_content
+                        if server_content and server_content.model_turn:
+                            for part in server_content.model_turn.parts:
+                                if part.inline_data and part.inline_data.data:
+                                    b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
+                                    await websocket.send_json({"audio": b64_audio})
+                        if server_content and server_content.turn_complete:
+                            await websocket.send_json({"turn_complete": True})
+                        if server_content and server_content.interrupted:
+                            await websocket.send_json({"interrupted": True})
 
-            await asyncio.gather(browser_to_gemini(), gemini_to_browser())
+            t1 = asyncio.create_task(browser_to_gemini())
+            t2 = asyncio.create_task(gemini_to_browser())
+            done, pending = await asyncio.wait(
+                [t1, t2], return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            for task in done:
+                exc = task.exception()
+                if exc and not isinstance(exc, WebSocketDisconnect):
+                    raise exc
     except Exception as e:
         try:
             await websocket.send_json({"error": f"{type(e).__name__}: {e}"})
@@ -174,10 +198,19 @@ async def web_app():
         <div id="debug"></div>
 
         <script>
-            let audioCtx;
+            let playCtx;
+            let micCtx;
             let nextPlayTime = 0;
             let activeSources = [];
-            let chunkCount = 0;
+            let rxChunks = 0;
+            let txChunks = 0;
+            let micLevel = 0;
+            let pingTimer = null;
+
+            function updateDebug() {
+                document.getElementById('debug').innerText =
+                    `Empfangen: ${rxChunks} | Gesendet: ${txChunks} | Mikro-Pegel: ${micLevel}%`;
+            }
 
             function floatTo16BitPCM(float32Array) {
                 const buffer = new ArrayBuffer(float32Array.length * 2);
@@ -209,8 +242,8 @@ async def web_app():
             }
 
             async function playPcm24k(base64Str) {
-                if (audioCtx.state === 'suspended') {
-                    await audioCtx.resume();
+                if (playCtx.state === 'suspended') {
+                    await playCtx.resume();
                 }
                 const binary = atob(base64Str);
                 const evenLen = binary.length - (binary.length % 2);
@@ -226,14 +259,14 @@ async def web_app():
                     float32[i] = view.getInt16(i * 2, true) / 32768.0;
                 }
 
-                const audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
+                const audioBuffer = playCtx.createBuffer(1, float32.length, 24000);
                 audioBuffer.getChannelData(0).set(float32);
 
-                const source = audioCtx.createBufferSource();
+                const source = playCtx.createBufferSource();
                 source.buffer = audioBuffer;
-                source.connect(audioCtx.destination);
+                source.connect(playCtx.destination);
 
-                const now = audioCtx.currentTime;
+                const now = playCtx.currentTime;
                 if (nextPlayTime < now) nextPlayTime = now;
                 source.start(nextPlayTime);
                 nextPlayTime += audioBuffer.duration;
@@ -247,6 +280,63 @@ async def web_app():
                 };
             }
 
+            async function setupMicCapture(stream, ws) {
+                micCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+                await micCtx.resume();
+                const source = micCtx.createMediaStreamSource(stream);
+                let chunkBuffer = [];
+
+                function handleSamples(samples) {
+                    if (ws.readyState !== WebSocket.OPEN) return;
+                    let peak = 0;
+                    for (let i = 0; i < samples.length; i++) {
+                        const abs = Math.abs(samples[i]);
+                        if (abs > peak) peak = abs;
+                        chunkBuffer.push(samples[i]);
+                    }
+                    micLevel = Math.min(100, Math.round(peak * 300));
+
+                    if (chunkBuffer.length >= 1600) {
+                        const raw = new Float32Array(chunkBuffer);
+                        chunkBuffer = [];
+                        const down = downsample(raw, micCtx.sampleRate, 16000);
+                        const pcm16 = floatTo16BitPCM(down);
+                        ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
+                        txChunks++;
+                        if (txChunks % 5 === 0) updateDebug();
+                    }
+                }
+
+                try {
+                    const workletCode = `
+                        class MicProcessor extends AudioWorkletProcessor {
+                            process(inputs) {
+                                const input = inputs[0];
+                                if (input && input[0] && input[0].length > 0) {
+                                    this.port.postMessage(input[0]);
+                                }
+                                return true;
+                            }
+                        }
+                        registerProcessor('mic-processor', MicProcessor);
+                    `;
+                    const blob = new Blob([workletCode], { type: 'application/javascript' });
+                    const url = URL.createObjectURL(blob);
+                    await micCtx.audioWorklet.addModule(url);
+                    const node = new AudioWorkletNode(micCtx, 'mic-processor');
+                    node.port.onmessage = (e) => handleSamples(e.data);
+                    source.connect(node);
+                } catch (_) {
+                    const gain = micCtx.createGain();
+                    gain.gain.value = 0;
+                    const processor = micCtx.createScriptProcessor(4096, 1, 1);
+                    processor.onaudioprocess = (e) => handleSamples(e.inputBuffer.getChannelData(0));
+                    source.connect(processor);
+                    processor.connect(gain);
+                    gain.connect(micCtx.destination);
+                }
+            }
+
             async function startCall() {
                 const statusEl = document.getElementById('status');
                 const debugEl = document.getElementById('debug');
@@ -254,8 +344,8 @@ async def web_app():
                     document.getElementById('btn').style.display = 'none';
                     statusEl.innerText = 'Verbinde mit J.A.R.V.I.S...';
 
-                    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
-                    await audioCtx.resume();
+                    playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+                    await playCtx.resume();
 
                     const stream = await navigator.mediaDevices.getUserMedia({
                         audio: {
@@ -268,27 +358,23 @@ async def web_app():
                     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
                     const ws = new WebSocket(`${wsProto}//${location.host}/ws`);
 
-                    ws.onopen = () => {
+                    ws.onopen = async () => {
                         statusEl.innerText = 'Verbunden – J.A.R.V.I.S. hört zu...';
-                        const micSource = audioCtx.createMediaStreamSource(stream);
-                        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-                        processor.onaudioprocess = (e) => {
-                            if (ws.readyState !== WebSocket.OPEN) return;
-                            const input = e.inputBuffer.getChannelData(0);
-                            const down = downsample(input, audioCtx.sampleRate, 16000);
-                            const pcm16 = floatTo16BitPCM(down);
-                            ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
-                        };
-                        micSource.connect(processor);
-                        processor.connect(audioCtx.destination);
+                        await setupMicCapture(stream, ws);
+                        pingTimer = setInterval(() => {
+                            if (ws.readyState === WebSocket.OPEN) {
+                                ws.send(JSON.stringify({ type: 'ping' }));
+                            }
+                        }, 10000);
                     };
 
                     ws.onmessage = async (event) => {
                         const data = JSON.parse(event.data);
+                        if (data.type === 'pong') return;
                         if (data.audio) {
-                            chunkCount++;
+                            rxChunks++;
                             statusEl.innerText = 'J.A.R.V.I.S. spricht...';
-                            debugEl.innerText = `Audio-Pakete: ${chunkCount} | Audio-Status: ${audioCtx.state}`;
+                            updateDebug();
                             await playPcm24k(data.audio);
                         } else if (data.interrupted) {
                             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
@@ -302,6 +388,7 @@ async def web_app():
                     };
 
                     ws.onclose = () => {
+                        if (pingTimer) clearInterval(pingTimer);
                         statusEl.innerText = 'Verbindung getrennt';
                     };
                 } catch (err) {
