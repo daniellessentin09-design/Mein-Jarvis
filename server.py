@@ -8,7 +8,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from livekit import agents, api
-from livekit.agents import Agent, AgentSession, JobExecutorType, Worker, WorkerOptions
+from livekit.agents import Agent, AgentSession, JobExecutorType, WorkerOptions
+from livekit.agents.worker import Worker
 from livekit.plugins import google
 
 load_dotenv()
