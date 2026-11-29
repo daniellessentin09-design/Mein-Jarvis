@@ -1,5 +1,6 @@
-flask
-gunicorn
+fastapi
+uvicorn
 requests
+google-genai
 google-api-python-client
 google-auth
