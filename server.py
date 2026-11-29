@@ -32,7 +32,7 @@ GOOGLE_API_KEY = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or 
 
 LAST_SEEN_MAIL_UID: Optional[str] = None
 NOTIFIED_EVENT_IDS: set[str] = set()
-CURRENT_CALL_CONTEXT: str = "Normaler Sprachanruf."
+CURRENT_CALL_CONTEXT: str = ""
 
 
 # =====================================================================
@@ -463,7 +463,7 @@ async def gemini_live_proxy(websocket: WebSocket):
         f"Der Nutzer hat gerade deinen Anruf wegen folgendem Grund angenommen: '{call_reason}'. "
         "Beginne das Gespräch sofort, indem du ihn mit 'Sir' ansprichst und ihm diesen Grund mitteilst."
         if call_reason
-        else "Der Nutzer hat gerade einen Sprachkanal geöffnet. Begrüße ihn kurz mit 'Zu Diensten, Sir' und warte auf seine Frage."
+        else "Der Nutzer hat gerade einen Sprachkanal geöffnet. Begrüße ihn kurz mit 'Zu Diensten, Sir' und warte auf seine nächste Frage."
     )
 
     config = types.LiveConnectConfig(
@@ -476,7 +476,7 @@ async def gemini_live_proxy(websocket: WebSocket):
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
                 prefix_padding_ms=100,
-                silence_duration_ms=450,
+                silence_duration_ms=400,
             )
         ),
         tools=JARVIS_TOOLS,
@@ -493,7 +493,8 @@ async def gemini_live_proxy(websocket: WebSocket):
                         f"Aktuelles Datum und Uhrzeit in Deutschland (Europe/Berlin): {now_local}. "
                         f"{extra_context} "
                         "Du hast direkten Zugriff auf die E-Mails (Gmail) und den Google Kalender des Nutzers über deine Tools. "
-                        "Höre dem Nutzer aufmerksam zu und antworte auf jede Spracheingabe sofort per Sprache. Halte deine Antworten prägnant."
+                        "WICHTIG: Dies ist ein fortlaufendes Gespräch über mehrere Runden. Nach jeder deiner Antworten wird der Nutzer dir weitere Fragen stellen oder Anweisungen geben. "
+                        "Höre nach jeder Antwort sofort wieder zu und reagiere auf jede weitere Äußerung des Nutzers direkt per Sprache."
                     )
                 )
             ]
@@ -508,8 +509,6 @@ async def gemini_live_proxy(websocket: WebSocket):
             model="gemini-2.5-flash-native-audio-preview-12-2025",
             config=config,
         ) as session:
-            # Nur bei einem eingehenden Anruf mit Grund einen initialen Impuls senden;
-            # ansonsten bleibt der Kanal 100% im reinen Audio-Streaming-Modus!
             if call_reason:
                 await session.send(
                     input=f"Begrüße den Nutzer jetzt sofort und berichte über: {call_reason}",
@@ -551,7 +550,7 @@ async def gemini_live_proxy(websocket: WebSocket):
                             )
                         )
                         sent_packets += 1
-                        if sent_packets % 25 == 0:
+                        if sent_packets % 20 == 0:
                             await websocket.send_json({"sent_packets": sent_packets})
                 except Exception as exc:
                     if not stop_event.is_set():
@@ -594,7 +593,6 @@ async def gemini_live_proxy(websocket: WebSocket):
                                 await websocket.send_json({"user_text": user_transcript.strip()})
 
                             if server_content.model_turn:
-                                user_transcript = ""
                                 for part in server_content.model_turn.parts:
                                     if part.inline_data and part.inline_data.data:
                                         b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
@@ -1036,6 +1034,7 @@ HUD_HTML = """<!DOCTYPE html>
         let nextPlayTime = 0;
         let activeSources = [];
         let isMuted = false;
+        let isJarvisSpeaking = false;
         let serverAckPackets = 0;
 
         const urlParams = new URLSearchParams(window.location.search);
@@ -1068,8 +1067,7 @@ HUD_HTML = """<!DOCTYPE html>
             const buffer = new ArrayBuffer(float32Array.length * 2);
             const view = new DataView(buffer);
             for (let i = 0; i < float32Array.length; i++) {
-                // Leichte Mikrofon-Verstärkung (1.8x) für glasklare Erkennung auf Smartphones
-                let s = Math.max(-1, Math.min(1, float32Array[i] * 1.8));
+                let s = Math.max(-1, Math.min(1, float32Array[i] * 2.0));
                 view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
             }
             return new Uint8Array(buffer);
@@ -1121,6 +1119,7 @@ HUD_HTML = """<!DOCTYPE html>
             if (playCtx) { try { playCtx.close(); } catch (_) {} }
             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
             activeSources = [];
+            isJarvisSpeaking = false;
             document.getElementById('reactor').classList.remove('speaking', 'tool-active');
             document.getElementById('user-transcript').classList.add('hidden');
             document.getElementById('status').innerText = 'VERBINDUNG GETRENNT';
@@ -1161,14 +1160,21 @@ HUD_HTML = """<!DOCTYPE html>
             nextPlayTime += audioBuffer.duration;
             activeSources.push(source);
 
+            isJarvisSpeaking = true;
             document.getElementById('reactor').classList.add('speaking');
 
             source.onended = () => {
                 activeSources = activeSources.filter(s => s !== source);
                 if (activeSources.length === 0) {
-                    document.getElementById('reactor').classList.remove('speaking');
-                    document.getElementById('status').innerText = 'J.A.R.V.I.S. HÖRT ZU';
-                    document.getElementById('substatus').innerText = 'Sprechen Sie jetzt...';
+                    // 250ms Nachhallzeit abwarten, dann Mikrofon sofort wieder scharf schalten
+                    setTimeout(() => {
+                        if (activeSources.length === 0) {
+                            isJarvisSpeaking = false;
+                            document.getElementById('reactor').classList.remove('speaking');
+                            document.getElementById('status').innerText = 'J.A.R.V.I.S. HÖRT ZU';
+                            document.getElementById('substatus').innerText = 'Sprechen Sie jetzt...';
+                        }
+                    }, 250);
                 }
             };
         }
@@ -1185,7 +1191,6 @@ HUD_HTML = """<!DOCTYPE html>
                 statusEl.innerText = 'INITIALISIERE UPLINK...';
                 subEl.innerText = 'Audio-Schnittstelle & Neural-Link werden aufgebaut';
 
-                // Getrennte Audio-Kontexte: Native Hardware-Rate fürs Mikrofon, 24kHz für J.A.R.V.I.S. Stimme
                 micCtx = new (window.AudioContext || window.webkitAudioContext)();
                 playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
                 await micCtx.resume();
@@ -1224,14 +1229,18 @@ HUD_HTML = """<!DOCTYPE html>
                         for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
                         const rms = Math.sqrt(sum / input.length);
 
+                        // Während J.A.R.V.I.S. selbst spricht, wird Stille gesendet, damit sein eigenes Lautsprecher-Echo die Spracherkennung nicht blockiert
                         const down = downsample(input, micCtx.sampleRate, 16000);
+                        if (isJarvisSpeaking) {
+                            down.fill(0);
+                        }
                         const pcm16 = floatTo16BitPCM(down);
                         ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
 
                         sentChunks++;
                         if (sentChunks % 4 === 0) {
-                            const level = Math.min(100, Math.round(rms * 500));
-                            debugEl.innerText = `MIC: ${level}% // UPLINK-PAKETE: ${serverAckPackets}`;
+                            const level = isJarvisSpeaking ? 0 : Math.min(100, Math.round(rms * 500));
+                            debugEl.innerText = `MIC: ${level}% // UPLINK: ${serverAckPackets}`;
                         }
                     };
 
@@ -1265,6 +1274,7 @@ HUD_HTML = """<!DOCTYPE html>
                         activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
                         activeSources = [];
                         nextPlayTime = 0;
+                        isJarvisSpeaking = false;
                         document.getElementById('reactor').classList.remove('speaking');
                         statusEl.innerText = 'J.A.R.V.I.S. HÖRT ZU';
                         subEl.innerText = 'Sprechen Sie jetzt...';
