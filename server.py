@@ -6,15 +6,16 @@ import json
 import logging
 import os
 import smtplib
-from contextlib import contextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.mime.text import MIMEText
 from typing import Iterator, Optional
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from google import genai
 from google.genai import types
@@ -24,16 +25,52 @@ from googleapiclient.discovery import Resource, build
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("jarvis")
 
-app = FastAPI(title="J.A.R.V.I.S. Core")
-
 LOCAL_TZ = ZoneInfo("Europe/Berlin")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
 APP_URL = os.getenv("APP_URL", "").strip().rstrip("/")
 GOOGLE_API_KEY = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 
+# Merkt sich bereits gemeldete Mails/Termine und den letzten Anrufgrund
+LAST_SEEN_MAIL_UID: Optional[str] = None
+NOTIFIED_EVENT_IDS: set[str] = set()
+CURRENT_CALL_CONTEXT: str = "Standard-Anruf oder Morgen-Briefing."
+
 
 # =====================================================================
-# 1. GMAIL & GOOGLE KALENDER SERVICES (Dauerhaft ohne Token-Ablauf)
+# 1. ANRUF-AUSLÖSER (NTFY PUSH + KONTEXT FÜR DAS GESPRÄCH)
+# =====================================================================
+
+def trigger_jarvis_call(reason: str, title: str = "J.A.R.V.I.S. ruft an...") -> bool:
+    global CURRENT_CALL_CONTEXT
+    CURRENT_CALL_CONTEXT = reason
+
+    if not NTFY_TOPIC or not APP_URL:
+        logger.warning("Kann Anruf nicht senden: NTFY_TOPIC oder APP_URL fehlt.")
+        return False
+
+    call_url = f"{APP_URL}/call?reason={quote(reason)}"
+    try:
+        requests.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=f"{reason} – Tippen zum Abheben.".encode("utf-8"),
+            headers={
+                "Title": title,
+                "Priority": "urgent",
+                "Tags": "telephone_receiver",
+                "Click": call_url,
+                "Actions": f"view, Abheben, {call_url}",
+            },
+            timeout=10,
+        )
+        logger.info("Anruf ausgelöst: %s", reason)
+        return True
+    except Exception as exc:
+        logger.error("Fehler beim Senden des ntfy-Anrufs: %s", exc)
+        return False
+
+
+# =====================================================================
+# 2. GMAIL & GOOGLE KALENDER SERVICES
 # =====================================================================
 
 class GmailService:
@@ -72,6 +109,29 @@ class GmailService:
                 client.logout()
             except Exception:
                 pass
+
+    def check_newest_email_meta(self) -> Optional[tuple[str, str, str]]:
+        """Gibt (uid, sender, subject) der neuesten E-Mail zurück."""
+        if not self.is_configured:
+            return None
+        try:
+            with self._imap_session() as mail:
+                mail.select("INBOX", readonly=True)
+                status, data = mail.uid("search", None, "ALL")
+                if status != "OK" or not data or not data[0]:
+                    return None
+                uids = data[0].split()
+                latest_uid = uids[-1].decode("ascii")
+                _, msg_data = mail.uid("fetch", latest_uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+                if not msg_data or not isinstance(msg_data[0], tuple):
+                    return None
+                msg = email.message_from_bytes(msg_data[0][1])
+                sender = self._decode_header_value(msg.get("From")) or "Unbekannt"
+                subject = self._decode_header_value(msg.get("Subject")) or "(Kein Betreff)"
+                return latest_uid, sender, subject
+        except Exception as exc:
+            logger.debug("IMAP-Check fehlgeschlagen: %s", exc)
+            return None
 
     def fetch_recent_emails(self, limit: int = 5) -> str:
         if not self.is_configured:
@@ -145,6 +205,28 @@ class GoogleCalendarService:
             return f"{dt.strftime('%d.%m.%Y')} (Ganztägig)"
         return "Unbekannte Zeit"
 
+    def get_imminent_events(self, minutes_ahead: int = 15) -> list[dict]:
+        """Findet Termine, die in den nächsten X Minuten starten."""
+        try:
+            service = self._get_client()
+            now = datetime.now(timezone.utc)
+            soon = now + timedelta(minutes=minutes_ahead)
+            response = (
+                service.events()
+                .list(
+                    calendarId=self.calendar_id,
+                    timeMin=now.isoformat(),
+                    timeMax=soon.isoformat(),
+                    singleEvents=True,
+                    orderBy="startTime",
+                )
+                .execute()
+            )
+            return response.get("items", [])
+        except Exception as exc:
+            logger.debug("Kalender-Reminder-Check fehlgeschlagen: %s", exc)
+            return []
+
     def list_upcoming_events(self, max_results: int = 8) -> str:
         try:
             service = self._get_client()
@@ -192,7 +274,61 @@ calendar_service = GoogleCalendarService()
 
 
 # =====================================================================
-# 2. GEMINI LIVE TOOL-DEFINITIONEN & AUSFÜHRUNG
+# 3. PROAKTIVER HINTERGRUND-WÄCHTER (MAILS & TERMINE)
+# =====================================================================
+
+async def jarvis_watcher_loop():
+    """Überwacht im Hintergrund neue E-Mails und bevorstehende Termine."""
+    global LAST_SEEN_MAIL_UID
+    await asyncio.sleep(10)
+
+    # Initialen Mail-Stand merken, damit beim Serverstart keine alte Mail ausgelöst wird
+    initial = await asyncio.to_thread(gmail_service.check_newest_email_meta)
+    if initial:
+        LAST_SEEN_MAIL_UID = initial[0]
+
+    while True:
+        try:
+            # 1. Neue E-Mails prüfen
+            latest = await asyncio.to_thread(gmail_service.check_newest_email_meta)
+            if latest:
+                uid, sender, subject = latest
+                if LAST_SEEN_MAIL_UID is not None and uid != LAST_SEEN_MAIL_UID:
+                    LAST_SEEN_MAIL_UID = uid
+                    reason = f"Neue E-Mail eingegangen von {sender} mit dem Betreff: {subject}"
+                    await asyncio.to_thread(trigger_jarvis_call, reason, "J.A.R.V.I.S.: Neue E-Mail")
+                else:
+                    LAST_SEEN_MAIL_UID = uid
+
+            # 2. Termine in den nächsten 15 Minuten prüfen
+            imminent = await asyncio.to_thread(calendar_service.get_imminent_events, 15)
+            for ev in imminent:
+                ev_id = ev.get("id")
+                if ev_id and ev_id not in NOTIFIED_EVENT_IDS and "dateTime" in ev.get("start", {}):
+                    NOTIFIED_EVENT_IDS.add(ev_id)
+                    title = ev.get("summary", "Termin")
+                    dt = datetime.fromisoformat(ev["start"]["dateTime"]).astimezone(LOCAL_TZ)
+                    reason = f"Termin-Erinnerung: '{title}' beginnt um {dt.strftime('%H:%M')} Uhr."
+                    await asyncio.to_thread(trigger_jarvis_call, reason, "J.A.R.V.I.S.: Termin in Kürze")
+
+        except Exception as exc:
+            logger.error("Watcher-Loop Fehler: %s", exc)
+
+        await asyncio.sleep(120)  # Alle 2 Minuten prüfen
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(jarvis_watcher_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="J.A.R.V.I.S. Core", lifespan=lifespan)
+
+
+# =====================================================================
+# 4. GEMINI LIVE TOOL-DEFINITIONEN & AUSFÜHRUNG
 # =====================================================================
 
 JARVIS_TOOLS = [
@@ -278,7 +414,7 @@ def execute_tool_sync(name: str, args: dict) -> str:
 
 
 # =====================================================================
-# 3. FASTAPI ROUTEN & WEBSOCKET PROXY
+# 5. FASTAPI ROUTEN & WEBSOCKET PROXY
 # =====================================================================
 
 @app.get("/health")
@@ -292,22 +428,18 @@ def health_check():
 
 @app.get("/wake-up")
 def trigger_morning_call():
-    if not NTFY_TOPIC or not APP_URL:
-        return {"error": "NTFY_TOPIC oder APP_URL fehlt in den Environment Variables"}
-
-    requests.post(
-        f"https://ntfy.sh/{NTFY_TOPIC}",
-        data="Eingehender Anruf von J.A.R.V.I.S. – Tippen zum Abheben.".encode("utf-8"),
-        headers={
-            "Title": "J.A.R.V.I.S. ruft an...",
-            "Priority": "urgent",
-            "Tags": "telephone_receiver",
-            "Click": f"{APP_URL}/call",
-            "Actions": f"view, Abheben, {APP_URL}/call",
-        },
-        timeout=10,
+    ok = trigger_jarvis_call(
+        reason="Morgen-Weckruf: Begrüße den Nutzer, lies seine heutigen Termine aus dem Kalender und neue E-Mails vor.",
+        title="J.A.R.V.I.S. Morgen-Briefing",
     )
-    return {"status": "Anruf-Signal an Handy gesendet"}
+    return {"status": "Morgen-Anruf gesendet"} if ok else {"error": "NTFY_TOPIC oder APP_URL fehlt"}
+
+
+@app.get("/call-me")
+def trigger_custom_call(grund: str = Query(default="Ich habe eine wichtige Information für Sie, Sir.")):
+    """Manueller oder externer Trigger: Ruft sofort dein Handy an und nennt den übergebenen Grund."""
+    ok = trigger_jarvis_call(reason=grund, title="J.A.R.V.I.S. – Wichtige Meldung")
+    return {"status": "Anruf ausgelöst", "grund": grund} if ok else {"error": "NTFY_TOPIC oder APP_URL fehlt"}
 
 
 @app.websocket("/ws")
@@ -318,6 +450,8 @@ async def gemini_live_proxy(websocket: WebSocket):
         await websocket.close()
         return
 
+    # Optionalen Anrufgrund aus Query-Parametern lesen
+    call_reason = websocket.query_params.get("reason") or CURRENT_CALL_CONTEXT
     now_local = datetime.now(LOCAL_TZ).strftime("%A, %d.%m.%Y, %H:%M Uhr")
 
     client = genai.Client(
@@ -339,10 +473,11 @@ async def gemini_live_proxy(websocket: WebSocket):
                     text=(
                         f"Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
                         f"Aktuelles Datum und Uhrzeit in Deutschland (Europe/Berlin): {now_local}. "
+                        f"AKTUELLER ANRUFGRUND: {call_reason}. "
                         "Du hast direkten Zugriff auf die E-Mails (Gmail) und den Google Kalender des Nutzers über deine Tools. "
-                        "Wenn der Nutzer nach Terminen oder E-Mails fragt oder etwas eintragen/senden möchte, nutze sofort das passende Tool. "
-                        "Begrüße ihn freundlich mit 'Guten Morgen, Sir', gib ihm eine kurze motivierende Bemerkung "
-                        "und frage ihn, wie sein Plan für heute aussieht. Halte deine Antworten prägnant, klar und gesprächig."
+                        "Wenn der Anruf beginnt, sprich den Nutzer direkt mit 'Sir' an und berichte ihm sofort vom aktuellen Anrufgrund "
+                        "(nutze bei einem Morgen-Briefing oder wenn nötig sofort deine Tools 'get_upcoming_events' und 'get_recent_emails'). "
+                        "Halte deine Antworten prägnant, klar und gesprächig."
                     )
                 )
             ]
@@ -355,7 +490,7 @@ async def gemini_live_proxy(websocket: WebSocket):
             config=config,
         ) as session:
             await session.send(
-                input="Begrüße den Nutzer jetzt aktiv, da er gerade deinen Anruf angenommen hat.",
+                input=f"Der Nutzer hat deinen Anruf gerade angenommen. Starte jetzt das Gespräch basierend auf dem Grund: {call_reason}",
                 end_of_turn=True,
             )
 
@@ -416,7 +551,7 @@ async def gemini_live_proxy(websocket: WebSocket):
 
 
 # =====================================================================
-# 4. STARK INDUSTRIES / J.A.R.V.I.S. HOLOGRAMM HUD
+# 6. STARK INDUSTRIES / J.A.R.V.I.S. HOLOGRAMM HUD
 # =====================================================================
 
 HUD_HTML = """<!DOCTYPE html>
@@ -546,13 +681,13 @@ HUD_HTML = """<!DOCTYPE html>
             justify-content: center;
             position: relative;
             z-index: 2;
-            gap: 22px;
+            gap: 20px;
         }
 
         .reactor-wrapper {
             position: relative;
-            width: 250px;
-            height: 250px;
+            width: 240px;
+            height: 240px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -566,15 +701,15 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         .ring-1 {
-            width: 246px;
-            height: 246px;
+            width: 236px;
+            height: 236px;
             border: 2px dashed rgba(0, 240, 255, 0.35);
             animation: spinCW 26s linear infinite;
         }
 
         .ring-2 {
-            width: 210px;
-            height: 210px;
+            width: 200px;
+            height: 200px;
             border-top: 3px solid var(--cyan);
             border-bottom: 3px solid var(--cyan);
             border-left: 3px solid transparent;
@@ -584,15 +719,15 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         .ring-3 {
-            width: 172px;
-            height: 172px;
+            width: 164px;
+            height: 164px;
             border: 1px dotted rgba(0, 240, 255, 0.55);
             animation: spinCW 18s linear infinite;
         }
 
         .reactor-core {
-            width: 122px;
-            height: 122px;
+            width: 116px;
+            height: 116px;
             border-radius: 50%;
             background: radial-gradient(circle, #e8ffff 0%, #00f0ff 32%, #004e7c 75%, #021324 100%);
             box-shadow:
@@ -644,24 +779,24 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         #substatus {
-            font-size: 0.9rem;
-            color: rgba(160, 235, 255, 0.78);
-            letter-spacing: 0.8px;
+            font-size: 0.92rem;
+            color: rgba(160, 235, 255, 0.85);
+            letter-spacing: 0.6px;
             min-height: 22px;
         }
 
         .modules {
             display: flex;
-            gap: 10px;
+            gap: 8px;
             flex-wrap: wrap;
             justify-content: center;
         }
 
         .mod-badge {
-            padding: 5px 12px;
-            font-size: 0.75rem;
+            padding: 5px 10px;
+            font-size: 0.72rem;
             font-weight: 600;
-            letter-spacing: 1.5px;
+            letter-spacing: 1.4px;
             text-transform: uppercase;
             background: rgba(0, 240, 255, 0.06);
             border: 1px solid var(--cyan-dim);
@@ -678,7 +813,7 @@ HUD_HTML = """<!DOCTYPE html>
             display: flex;
             flex-direction: column;
             align-items: center;
-            gap: 12px;
+            gap: 10px;
             padding: 12px;
             background: var(--panel-bg);
             border: 1px solid var(--cyan-dim);
@@ -688,19 +823,19 @@ HUD_HTML = """<!DOCTYPE html>
 
         .controls {
             display: flex;
-            gap: 14px;
+            gap: 10px;
             justify-content: center;
             width: 100%;
-            max-width: 440px;
+            max-width: 460px;
         }
 
         button {
             flex: 1;
-            padding: 14px 20px;
+            padding: 13px 14px;
             font-family: 'Orbitron', sans-serif;
-            font-size: 0.85rem;
+            font-size: 0.8rem;
             font-weight: 700;
-            letter-spacing: 1.8px;
+            letter-spacing: 1.5px;
             text-transform: uppercase;
             border-radius: 4px;
             cursor: pointer;
@@ -714,10 +849,9 @@ HUD_HTML = """<!DOCTYPE html>
             box-shadow: 0 0 18px rgba(0, 240, 255, 0.28);
         }
 
-        .btn-primary:hover, .btn-primary:active {
+        .btn-primary:active {
             background: var(--cyan);
             color: #020914;
-            box-shadow: 0 0 28px var(--cyan-glow);
         }
 
         .btn-secondary {
@@ -738,15 +872,10 @@ HUD_HTML = """<!DOCTYPE html>
             border: 1px solid var(--danger);
         }
 
-        .btn-danger:active {
-            background: var(--danger);
-            color: #fff;
-        }
-
         #debug {
             font-size: 0.72rem;
             letter-spacing: 1px;
-            color: rgba(122, 185, 210, 0.7);
+            color: rgba(122, 185, 210, 0.75);
             text-align: center;
         }
 
@@ -763,7 +892,7 @@ HUD_HTML = """<!DOCTYPE html>
     <header>
         <div>
             <div class="sys-title">J.A.R.V.I.S.</div>
-            <div class="sys-sub">NEURAL VOICE INTERFACE // MK-VII</div>
+            <div class="sys-sub">PROACTIVE NEURAL INTERFACE</div>
         </div>
         <div class="telemetry-right">
             <div id="clock">--:--:--</div>
@@ -783,11 +912,11 @@ HUD_HTML = """<!DOCTYPE html>
 
         <div class="status-box">
             <div id="status">SYSTEM BEREIT</div>
-            <div id="substatus">Tippen Sie auf „Verbindung herstellen“, um den Sprachkanal zu öffnen.</div>
+            <div id="substatus">Tippen Sie auf „Abheben / Verbinden“, um den Sprachkanal zu öffnen.</div>
         </div>
 
         <div class="modules">
-            <div class="mod-badge" id="badge-audio">AUDIO: 24KHZ PCM</div>
+            <div class="mod-badge" id="badge-watch">WÄCHTER: AKTIV</div>
             <div class="mod-badge" id="badge-gmail">GMAIL: BEREIT</div>
             <div class="mod-badge" id="badge-cal">KALENDER: BEREIT</div>
         </div>
@@ -795,11 +924,12 @@ HUD_HTML = """<!DOCTYPE html>
 
     <footer>
         <div class="controls" id="start-controls">
-            <button class="btn-primary" id="btn-connect" onclick="startCall()">Verbindung herstellen</button>
+            <button class="btn-primary" id="btn-connect" onclick="startCall()">Abheben / Verbinden</button>
+            <button class="btn-secondary" onclick="testPushCall()">Test-Anruf</button>
         </div>
         <div class="controls hidden" id="active-controls">
             <button class="btn-secondary" id="btn-mute" onclick="toggleMute()">Mikrofon: AN</button>
-            <button class="btn-danger" onclick="endCall()">Trennen</button>
+            <button class="btn-danger" onclick="endCall()">Auflegen</button>
         </div>
         <div id="debug">TELEMETRIE: WARTE AUF INITIALISIERUNG</div>
     </footer>
@@ -810,8 +940,15 @@ HUD_HTML = """<!DOCTYPE html>
         let mediaStream;
         let nextPlayTime = 0;
         let activeSources = [];
-        let chunkCount = 0;
         let isMuted = false;
+
+        // Zeigt den Anrufgrund an, falls über Benachrichtigung geöffnet
+        const urlParams = new URLSearchParams(window.location.search);
+        const incomingReason = urlParams.get('reason');
+        if (incomingReason) {
+            document.getElementById('status').innerText = 'EINGEHENDER ANRUF';
+            document.getElementById('substatus').innerText = incomingReason;
+        }
 
         function updateClock() {
             const now = new Date();
@@ -819,6 +956,18 @@ HUD_HTML = """<!DOCTYPE html>
         }
         setInterval(updateClock, 1000);
         updateClock();
+
+        async function testPushCall() {
+            const subEl = document.getElementById('substatus');
+            subEl.innerText = 'Sende Push-Anruf an dein Handy...';
+            try {
+                const res = await fetch('/call-me?grund=' + encodeURIComponent('Manueller Testanruf von J.A.R.V.I.S. – Alle Systeme laufen optimal.'));
+                const data = await res.json();
+                subEl.innerText = data.status || data.error || 'Signal gesendet.';
+            } catch (e) {
+                subEl.innerText = 'Fehler beim Auslösen des Testanrufs.';
+            }
+        }
 
         function floatTo16BitPCM(float32Array) {
             const buffer = new ArrayBuffer(float32Array.length * 2);
@@ -935,7 +1084,8 @@ HUD_HTML = """<!DOCTYPE html>
                 });
 
                 const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-                ws = new WebSocket(`${wsProto}//${location.host}/ws`);
+                const query = incomingReason ? `?reason=${encodeURIComponent(incomingReason)}` : '';
+                ws = new WebSocket(`${wsProto}//${location.host}/ws${query}`);
 
                 ws.onopen = () => {
                     statusEl.innerText = 'UPLINK AKTIV';
@@ -975,13 +1125,10 @@ HUD_HTML = """<!DOCTYPE html>
                 ws.onmessage = async (event) => {
                     const data = JSON.parse(event.data);
                     if (data.audio) {
-                        chunkCount++;
                         document.getElementById('reactor').classList.remove('tool-active');
                         document.getElementById('badge-gmail').classList.remove('highlight');
                         document.getElementById('badge-cal').classList.remove('highlight');
                         statusEl.innerText = 'J.A.R.V.I.S. SPRICHT';
-                        subEl.innerText = 'Audio-Stream aktiv';
-                        debugEl.innerText = `PAKETE: ${chunkCount} // AUDIO: ${audioCtx.state.toUpperCase()}`;
                         await playPcm24k(data.audio);
                     } else if (data.tool) {
                         document.getElementById('reactor').classList.add('tool-active');
@@ -998,7 +1145,7 @@ HUD_HTML = """<!DOCTYPE html>
                         nextPlayTime = 0;
                         document.getElementById('reactor').classList.remove('speaking');
                         statusEl.innerText = 'J.A.R.V.I.S. HÖRT ZU';
-                        subEl.innerText = 'Unterbrochen – ich höre zu, Sir.';
+                        subEl.innerText = 'Sprechen Sie jetzt...';
                     } else if (data.error) {
                         statusEl.innerText = 'SYSTEMFEHLER';
                         subEl.innerText = data.error;
