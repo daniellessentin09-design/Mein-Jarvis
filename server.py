@@ -461,6 +461,7 @@ async def gemini_live_proxy(websocket: WebSocket):
 
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
         tools=JARVIS_TOOLS,
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
@@ -484,8 +485,7 @@ async def gemini_live_proxy(websocket: WebSocket):
         ),
     )
 
-    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=20)
-    text_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=10)
+    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=25)
     stop_event = asyncio.Event()
 
     try:
@@ -510,9 +510,7 @@ async def gemini_live_proxy(websocket: WebSocket):
                     while not stop_event.is_set():
                         msg = await websocket.receive_text()
                         data = json.loads(msg)
-                        if "text" in data and data["text"].strip():
-                            text_queue.put_nowait(data["text"].strip())
-                        elif "audio" in data:
+                        if "audio" in data:
                             pcm_bytes = base64.b64decode(data["audio"])
                             if audio_queue.full():
                                 try:
@@ -526,24 +524,11 @@ async def gemini_live_proxy(websocket: WebSocket):
                     logger.debug("Browser-Empfang beendet: %s", exc)
                     stop_event.set()
 
-            async def send_to_gemini():
+            async def send_audio_to_gemini():
                 try:
                     while not stop_event.is_set():
-                        # 1. Erkannte Sprache als Text-Turn bevorzugt senden (garantiert Antwort!)
-                        if not text_queue.empty():
-                            spoken_text = text_queue.get_nowait()
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[types.Part.from_text(text=spoken_text)],
-                                ),
-                                turn_complete=True,
-                            )
-                            continue
-
-                        # 2. Live-Audio-Chunks streamen
                         try:
-                            pcm_bytes = await asyncio.wait_for(audio_queue.get(), timeout=0.15)
+                            pcm_bytes = await asyncio.wait_for(audio_queue.get(), timeout=0.5)
                         except asyncio.TimeoutError:
                             continue
 
@@ -563,6 +548,7 @@ async def gemini_live_proxy(websocket: WebSocket):
                             pass
 
             async def gemini_to_browser():
+                transcript_buffer = ""
                 try:
                     async for response in session.receive():
                         if stop_event.is_set():
@@ -586,15 +572,26 @@ async def gemini_live_proxy(websocket: WebSocket):
                             )
 
                         server_content = response.server_content
-                        if server_content and server_content.model_turn:
-                            for part in server_content.model_turn.parts:
-                                if part.inline_data and part.inline_data.data:
-                                    b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
-                                    await websocket.send_json({"audio": b64_audio})
-                        if server_content and server_content.turn_complete:
-                            await websocket.send_json({"turn_complete": True})
-                        if server_content and server_content.interrupted:
-                            await websocket.send_json({"interrupted": True})
+                        if server_content:
+                            # Live-Transkription von Gemini an das HUD senden
+                            in_trans = getattr(server_content, "input_transcription", None)
+                            if in_trans and getattr(in_trans, "text", None):
+                                transcript_buffer += in_trans.text
+                                await websocket.send_json({"user_text": transcript_buffer.strip()})
+
+                            if server_content.model_turn:
+                                transcript_buffer = ""
+                                for part in server_content.model_turn.parts:
+                                    if part.inline_data and part.inline_data.data:
+                                        b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
+                                        await websocket.send_json({"audio": b64_audio})
+
+                            if server_content.turn_complete:
+                                transcript_buffer = ""
+                                await websocket.send_json({"turn_complete": True})
+                            if server_content.interrupted:
+                                transcript_buffer = ""
+                                await websocket.send_json({"interrupted": True})
                 except Exception as exc:
                     if not stop_event.is_set():
                         logger.error("Gemini-Empfang unterbrochen: %s", exc)
@@ -602,7 +599,7 @@ async def gemini_live_proxy(websocket: WebSocket):
 
             await asyncio.gather(
                 receive_from_browser(),
-                send_to_gemini(),
+                send_audio_to_gemini(),
                 gemini_to_browser(),
                 return_exceptions=True,
             )
@@ -850,7 +847,6 @@ HUD_HTML = """<!DOCTYPE html>
             min-height: 20px;
         }
 
-        /* Kleine Live-Untertitel-Box für deine erkannte Sprache */
         #user-transcript {
             margin-top: 8px;
             padding: 5px 12px;
@@ -996,7 +992,7 @@ HUD_HTML = """<!DOCTYPE html>
         <div class="status-box">
             <div id="status">SYSTEM BEREIT</div>
             <div id="substatus">Tippen Sie auf „Abheben / Verbinden“, um den Sprachkanal zu öffnen.</div>
-            <div id="user-transcript" class="hidden">Spracherkennung bereit...</div>
+            <div id="user-transcript" class="hidden">Mikrofon dauerhaft aktiv...</div>
         </div>
 
         <div class="modules">
@@ -1022,7 +1018,6 @@ HUD_HTML = """<!DOCTYPE html>
         let audioCtx;
         let ws;
         let mediaStream;
-        let recognition;
         let nextPlayTime = 0;
         let activeSources = [];
         let isMuted = false;
@@ -1092,69 +1087,17 @@ HUD_HTML = """<!DOCTYPE html>
             return btoa(binary);
         }
 
-        function startSpeechTranscript() {
-            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-            const transcriptEl = document.getElementById('user-transcript');
-            transcriptEl.classList.remove('hidden');
-
-            if (!SpeechRec) {
-                transcriptEl.innerText = 'Live-Untertitel auf diesem Browser nicht verfügbar.';
-                return;
-            }
-
-            recognition = new SpeechRec();
-            recognition.lang = 'de-DE';
-            recognition.continuous = true;
-            recognition.interimResults = true;
-
-            recognition.onresult = (event) => {
-                if (isMuted) return;
-                let interim = '';
-                let finalChunk = '';
-
-                for (let i = event.resultIndex; i < event.results.length; i++) {
-                    const txt = event.results[i][0].transcript;
-                    if (event.results[i].isFinal) {
-                        finalChunk += txt;
-                    } else {
-                        interim += txt;
-                    }
-                }
-
-                if (interim) {
-                    transcriptEl.innerText = `Du: „${interim}…“`;
-                }
-                if (finalChunk.trim()) {
-                    const cleanText = finalChunk.trim();
-                    transcriptEl.innerText = `Du: „${cleanText}“`;
-                    // Schickt den erkannten Satz an J.A.R.V.I.S., falls er gerade nicht selbst spricht
-                    if (ws && ws.readyState === WebSocket.OPEN && activeSources.length === 0) {
-                        ws.send(JSON.stringify({ text: cleanText }));
-                        document.getElementById('status').innerText = 'VERARBEITE...';
-                    }
-                }
-            };
-
-            recognition.onerror = () => {};
-            recognition.onend = () => {
-                // Automatisch weiterlauschen, solange der Anruf aktiv ist
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    try { recognition.start(); } catch (_) {}
-                }
-            };
-
-            try { recognition.start(); } catch (_) {}
-        }
-
         function toggleMute() {
             isMuted = !isMuted;
             const btn = document.getElementById('btn-mute');
             btn.innerText = isMuted ? 'Mikrofon: STUMM' : 'Mikrofon: AN';
             btn.classList.toggle('muted', isMuted);
+            if (mediaStream) {
+                mediaStream.getAudioTracks().forEach(t => { t.enabled = !isMuted; });
+            }
         }
 
         function endCall() {
-            if (recognition) { try { recognition.stop(); } catch (_) {} }
             if (ws) ws.close();
             if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
@@ -1215,6 +1158,7 @@ HUD_HTML = """<!DOCTYPE html>
             const statusEl = document.getElementById('status');
             const subEl = document.getElementById('substatus');
             const debugEl = document.getElementById('debug');
+            const transcriptEl = document.getElementById('user-transcript');
 
             try {
                 document.getElementById('start-controls').classList.add('hidden');
@@ -1241,11 +1185,11 @@ HUD_HTML = """<!DOCTYPE html>
                     statusEl.innerText = 'UPLINK AKTIV';
                     subEl.innerText = 'J.A.R.V.I.S. ist bereit.';
                     document.getElementById('conn-badge').innerText = 'LIVE';
-
-                    startSpeechTranscript();
+                    transcriptEl.innerText = 'Mikrofon dauerhaft aktiv...';
+                    transcriptEl.classList.remove('hidden');
 
                     const micSource = audioCtx.createMediaStreamSource(mediaStream);
-                    const processor = audioCtx.createScriptProcessor(8192, 1, 1);
+                    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
                     const silentGain = audioCtx.createGain();
                     silentGain.gain.value = 0;
 
@@ -1263,7 +1207,7 @@ HUD_HTML = """<!DOCTYPE html>
                         ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
 
                         sentChunks++;
-                        if (sentChunks % 3 === 0) {
+                        if (sentChunks % 4 === 0) {
                             const level = Math.min(100, Math.round(rms * 400));
                             debugEl.innerText = `MIC-PEGEL: ${level}% // RATE: ${audioCtx.sampleRate}HZ`;
                         }
@@ -1276,7 +1220,9 @@ HUD_HTML = """<!DOCTYPE html>
 
                 ws.onmessage = async (event) => {
                     const data = JSON.parse(event.data);
-                    if (data.audio) {
+                    if (data.user_text) {
+                        transcriptEl.innerText = `Du: „${data.user_text}“`;
+                    } else if (data.audio) {
                         document.getElementById('reactor').classList.remove('tool-active');
                         document.getElementById('badge-gmail').classList.remove('highlight');
                         document.getElementById('badge-cal').classList.remove('highlight');
@@ -1306,7 +1252,6 @@ HUD_HTML = """<!DOCTYPE html>
                 };
 
                 ws.onclose = () => {
-                    if (recognition) { try { recognition.stop(); } catch (_) {} }
                     document.getElementById('conn-badge').innerText = 'GETRENNT';
                     statusEl.innerText = 'VERBINDUNG BEENDET';
                     document.getElementById('active-controls').classList.add('hidden');
