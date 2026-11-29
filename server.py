@@ -32,7 +32,7 @@ GOOGLE_API_KEY = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or 
 
 LAST_SEEN_MAIL_UID: Optional[str] = None
 NOTIFIED_EVENT_IDS: set[str] = set()
-CURRENT_CALL_CONTEXT: str = "Standard-Anruf oder Morgen-Briefing."
+CURRENT_CALL_CONTEXT: str = "Normaler Sprachanruf."
 
 
 # =====================================================================
@@ -450,8 +450,8 @@ async def gemini_live_proxy(websocket: WebSocket):
         await websocket.close()
         return
 
-    raw_reason = websocket.query_params.get("reason") or CURRENT_CALL_CONTEXT
-    call_reason = " ".join(raw_reason.split())[:300]
+    raw_reason = websocket.query_params.get("reason")
+    call_reason = " ".join(raw_reason.split())[:300] if raw_reason else ""
     now_local = datetime.now(LOCAL_TZ).strftime("%A, %d.%m.%Y, %H:%M Uhr")
 
     client = genai.Client(
@@ -459,9 +459,26 @@ async def gemini_live_proxy(websocket: WebSocket):
         http_options={"api_version": "v1alpha"},
     )
 
+    extra_context = (
+        f"Der Nutzer hat gerade deinen Anruf wegen folgendem Grund angenommen: '{call_reason}'. "
+        "Beginne das Gespräch sofort, indem du ihn mit 'Sir' ansprichst und ihm diesen Grund mitteilst."
+        if call_reason
+        else "Der Nutzer hat gerade einen Sprachkanal geöffnet. Begrüße ihn kurz mit 'Zu Diensten, Sir' und warte auf seine Frage."
+    )
+
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
         input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                disabled=False,
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                prefix_padding_ms=100,
+                silence_duration_ms=450,
+            )
+        ),
         tools=JARVIS_TOOLS,
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
@@ -474,18 +491,16 @@ async def gemini_live_proxy(websocket: WebSocket):
                     text=(
                         f"Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
                         f"Aktuelles Datum und Uhrzeit in Deutschland (Europe/Berlin): {now_local}. "
-                        f"AKTUELLER ANRUFGRUND: {call_reason}. "
+                        f"{extra_context} "
                         "Du hast direkten Zugriff auf die E-Mails (Gmail) und den Google Kalender des Nutzers über deine Tools. "
-                        "Wenn der Anruf beginnt, sprich den Nutzer direkt mit 'Sir' an und berichte ihm sofort vom aktuellen Anrufgrund "
-                        "(nutze bei einem Morgen-Briefing oder wenn nötig sofort deine Tools 'get_upcoming_events' und 'get_recent_emails'). "
-                        "Antworte danach auf jede Frage des Nutzers direkt per Sprache. Halte deine Antworten prägnant und gesprächig."
+                        "Höre dem Nutzer aufmerksam zu und antworte auf jede Spracheingabe sofort per Sprache. Halte deine Antworten prägnant."
                     )
                 )
             ]
         ),
     )
 
-    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=25)
+    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=30)
     stop_event = asyncio.Event()
 
     try:
@@ -493,17 +508,13 @@ async def gemini_live_proxy(websocket: WebSocket):
             model="gemini-2.5-flash-native-audio-preview-12-2025",
             config=config,
         ) as session:
-            await session.send_client_content(
-                turns=types.Content(
-                    role="user",
-                    parts=[
-                        types.Part.from_text(
-                            text=f"Der Nutzer hat deinen Anruf angenommen. Berichte ihm jetzt direkt über folgenden Grund: {call_reason}"
-                        )
-                    ],
-                ),
-                turn_complete=True,
-            )
+            # Nur bei einem eingehenden Anruf mit Grund einen initialen Impuls senden;
+            # ansonsten bleibt der Kanal 100% im reinen Audio-Streaming-Modus!
+            if call_reason:
+                await session.send(
+                    input=f"Begrüße den Nutzer jetzt sofort und berichte über: {call_reason}",
+                    end_of_turn=True,
+                )
 
             async def receive_from_browser():
                 try:
@@ -525,6 +536,7 @@ async def gemini_live_proxy(websocket: WebSocket):
                     stop_event.set()
 
             async def send_audio_to_gemini():
+                sent_packets = 0
                 try:
                     while not stop_event.is_set():
                         try:
@@ -538,17 +550,20 @@ async def gemini_live_proxy(websocket: WebSocket):
                                 mime_type="audio/pcm;rate=16000",
                             )
                         )
+                        sent_packets += 1
+                        if sent_packets % 25 == 0:
+                            await websocket.send_json({"sent_packets": sent_packets})
                 except Exception as exc:
                     if not stop_event.is_set():
                         logger.error("Gemini-Stream unterbrochen: %s", exc)
                         stop_event.set()
                         try:
-                            await websocket.send_json({"error": "Verbindung unterbrochen – bitte neu verbinden."})
+                            await websocket.send_json({"error": f"Audio-Uplink: {exc}"})
                         except Exception:
                             pass
 
             async def gemini_to_browser():
-                transcript_buffer = ""
+                user_transcript = ""
                 try:
                     async for response in session.receive():
                         if stop_event.is_set():
@@ -573,24 +588,23 @@ async def gemini_live_proxy(websocket: WebSocket):
 
                         server_content = response.server_content
                         if server_content:
-                            # Live-Transkription von Gemini an das HUD senden
                             in_trans = getattr(server_content, "input_transcription", None)
                             if in_trans and getattr(in_trans, "text", None):
-                                transcript_buffer += in_trans.text
-                                await websocket.send_json({"user_text": transcript_buffer.strip()})
+                                user_transcript += in_trans.text
+                                await websocket.send_json({"user_text": user_transcript.strip()})
 
                             if server_content.model_turn:
-                                transcript_buffer = ""
+                                user_transcript = ""
                                 for part in server_content.model_turn.parts:
                                     if part.inline_data and part.inline_data.data:
                                         b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
                                         await websocket.send_json({"audio": b64_audio})
 
                             if server_content.turn_complete:
-                                transcript_buffer = ""
+                                user_transcript = ""
                                 await websocket.send_json({"turn_complete": True})
                             if server_content.interrupted:
-                                transcript_buffer = ""
+                                user_transcript = ""
                                 await websocket.send_json({"interrupted": True})
                 except Exception as exc:
                     if not stop_event.is_set():
@@ -860,7 +874,7 @@ HUD_HTML = """<!DOCTYPE html>
             max-width: 390px;
             margin-left: auto;
             margin-right: auto;
-            opacity: 0.85;
+            opacity: 0.9;
             font-style: italic;
         }
 
@@ -1015,12 +1029,14 @@ HUD_HTML = """<!DOCTYPE html>
     </footer>
 
     <script>
-        let audioCtx;
+        let micCtx;
+        let playCtx;
         let ws;
         let mediaStream;
         let nextPlayTime = 0;
         let activeSources = [];
         let isMuted = false;
+        let serverAckPackets = 0;
 
         const urlParams = new URLSearchParams(window.location.search);
         const incomingReason = urlParams.get('reason');
@@ -1052,7 +1068,8 @@ HUD_HTML = """<!DOCTYPE html>
             const buffer = new ArrayBuffer(float32Array.length * 2);
             const view = new DataView(buffer);
             for (let i = 0; i < float32Array.length; i++) {
-                let s = Math.max(-1, Math.min(1, float32Array[i]));
+                // Leichte Mikrofon-Verstärkung (1.8x) für glasklare Erkennung auf Smartphones
+                let s = Math.max(-1, Math.min(1, float32Array[i] * 1.8));
                 view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
             }
             return new Uint8Array(buffer);
@@ -1100,6 +1117,8 @@ HUD_HTML = """<!DOCTYPE html>
         function endCall() {
             if (ws) ws.close();
             if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+            if (micCtx) { try { micCtx.close(); } catch (_) {} }
+            if (playCtx) { try { playCtx.close(); } catch (_) {} }
             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
             activeSources = [];
             document.getElementById('reactor').classList.remove('speaking', 'tool-active');
@@ -1112,8 +1131,8 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         async function playPcm24k(base64Str) {
-            if (audioCtx.state === 'suspended') {
-                await audioCtx.resume();
+            if (playCtx.state === 'suspended') {
+                await playCtx.resume();
             }
             const binary = atob(base64Str);
             const evenLen = binary.length - (binary.length % 2);
@@ -1129,14 +1148,14 @@ HUD_HTML = """<!DOCTYPE html>
                 float32[i] = view.getInt16(i * 2, true) / 32768.0;
             }
 
-            const audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
+            const audioBuffer = playCtx.createBuffer(1, float32.length, 24000);
             audioBuffer.getChannelData(0).set(float32);
 
-            const source = audioCtx.createBufferSource();
+            const source = playCtx.createBufferSource();
             source.buffer = audioBuffer;
-            source.connect(audioCtx.destination);
+            source.connect(playCtx.destination);
 
-            const now = audioCtx.currentTime;
+            const now = playCtx.currentTime;
             if (nextPlayTime < now) nextPlayTime = now;
             source.start(nextPlayTime);
             nextPlayTime += audioBuffer.duration;
@@ -1166,8 +1185,11 @@ HUD_HTML = """<!DOCTYPE html>
                 statusEl.innerText = 'INITIALISIERE UPLINK...';
                 subEl.innerText = 'Audio-Schnittstelle & Neural-Link werden aufgebaut';
 
-                audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
-                await audioCtx.resume();
+                // Getrennte Audio-Kontexte: Native Hardware-Rate fürs Mikrofon, 24kHz für J.A.R.V.I.S. Stimme
+                micCtx = new (window.AudioContext || window.webkitAudioContext)();
+                playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+                await micCtx.resume();
+                await playCtx.resume();
 
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
@@ -1182,15 +1204,15 @@ HUD_HTML = """<!DOCTYPE html>
                 ws = new WebSocket(`${wsProto}//${location.host}/ws${query}`);
 
                 ws.onopen = () => {
-                    statusEl.innerText = 'UPLINK AKTIV';
-                    subEl.innerText = 'J.A.R.V.I.S. ist bereit.';
+                    statusEl.innerText = 'J.A.R.V.I.S. HÖRT ZU';
+                    subEl.innerText = 'Sprechen Sie einfach los...';
                     document.getElementById('conn-badge').innerText = 'LIVE';
                     transcriptEl.innerText = 'Mikrofon dauerhaft aktiv...';
                     transcriptEl.classList.remove('hidden');
 
-                    const micSource = audioCtx.createMediaStreamSource(mediaStream);
-                    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-                    const silentGain = audioCtx.createGain();
+                    const micSource = micCtx.createMediaStreamSource(mediaStream);
+                    const processor = micCtx.createScriptProcessor(4096, 1, 1);
+                    const silentGain = micCtx.createGain();
                     silentGain.gain.value = 0;
 
                     let sentChunks = 0;
@@ -1202,25 +1224,27 @@ HUD_HTML = """<!DOCTYPE html>
                         for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
                         const rms = Math.sqrt(sum / input.length);
 
-                        const down = downsample(input, audioCtx.sampleRate, 16000);
+                        const down = downsample(input, micCtx.sampleRate, 16000);
                         const pcm16 = floatTo16BitPCM(down);
                         ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
 
                         sentChunks++;
                         if (sentChunks % 4 === 0) {
-                            const level = Math.min(100, Math.round(rms * 400));
-                            debugEl.innerText = `MIC-PEGEL: ${level}% // RATE: ${audioCtx.sampleRate}HZ`;
+                            const level = Math.min(100, Math.round(rms * 500));
+                            debugEl.innerText = `MIC: ${level}% // UPLINK-PAKETE: ${serverAckPackets}`;
                         }
                     };
 
                     micSource.connect(processor);
                     processor.connect(silentGain);
-                    silentGain.connect(audioCtx.destination);
+                    silentGain.connect(micCtx.destination);
                 };
 
                 ws.onmessage = async (event) => {
                     const data = JSON.parse(event.data);
-                    if (data.user_text) {
+                    if (data.sent_packets) {
+                        serverAckPackets = data.sent_packets;
+                    } else if (data.user_text) {
                         transcriptEl.innerText = `Du: „${data.user_text}“`;
                     } else if (data.audio) {
                         document.getElementById('reactor').classList.remove('tool-active');
