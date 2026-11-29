@@ -1,7 +1,5 @@
-fastapi
-uvicorn
-websockets
+flask
+gunicorn
 requests
-google-genai
 google-api-python-client
 google-auth
