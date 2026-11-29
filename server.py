@@ -41,13 +41,14 @@ CURRENT_CALL_CONTEXT: str = "Standard-Anruf oder Morgen-Briefing."
 
 def trigger_jarvis_call(reason: str, title: str = "J.A.R.V.I.S. ruft an...") -> bool:
     global CURRENT_CALL_CONTEXT
-    CURRENT_CALL_CONTEXT = reason
+    clean_reason = " ".join(reason.split())[:300]
+    CURRENT_CALL_CONTEXT = clean_reason
 
     if not NTFY_TOPIC or not APP_URL:
         logger.warning("Kann Anruf nicht senden: NTFY_TOPIC oder APP_URL fehlt.")
         return False
 
-    call_url = f"{APP_URL}/call?reason={quote(reason)}"
+    call_url = f"{APP_URL}/call?reason={quote(clean_reason)}"
     safe_title = (
         title.replace("\u2013", "-")
         .replace("\u2014", "-")
@@ -58,7 +59,7 @@ def trigger_jarvis_call(reason: str, title: str = "J.A.R.V.I.S. ruft an...") -> 
     try:
         requests.post(
             f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=f"{reason} - Tippen zum Abheben.".encode("utf-8"),
+            data=f"{clean_reason} - Tippen zum Abheben.".encode("utf-8"),
             headers={
                 "Title": safe_title,
                 "Priority": "urgent",
@@ -68,7 +69,7 @@ def trigger_jarvis_call(reason: str, title: str = "J.A.R.V.I.S. ruft an...") -> 
             },
             timeout=10,
         )
-        logger.info("Anruf ausgelöst: %s", reason)
+        logger.info("Anruf ausgelöst: %s", clean_reason)
         return True
     except Exception as exc:
         logger.error("Fehler beim Senden des ntfy-Anrufs: %s", exc)
@@ -453,7 +454,8 @@ async def gemini_live_proxy(websocket: WebSocket):
         await websocket.close()
         return
 
-    call_reason = websocket.query_params.get("reason") or CURRENT_CALL_CONTEXT
+    raw_reason = websocket.query_params.get("reason") or CURRENT_CALL_CONTEXT
+    call_reason = " ".join(raw_reason.split())[:300]
     now_local = datetime.now(LOCAL_TZ).strftime("%A, %d.%m.%Y, %H:%M Uhr")
 
     client = genai.Client(
@@ -491,9 +493,16 @@ async def gemini_live_proxy(websocket: WebSocket):
             model="gemini-2.5-flash-native-audio-preview-12-2025",
             config=config,
         ) as session:
-            await session.send(
-                input=f"Der Nutzer hat deinen Anruf gerade angenommen. Starte jetzt das Gespräch basierend auf dem Grund: {call_reason}",
-                end_of_turn=True,
+            await session.send_client_content(
+                turns=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text=f"Der Nutzer hat deinen Anruf angenommen. Berichte ihm jetzt direkt über folgenden Grund: {call_reason}"
+                        )
+                    ],
+                ),
+                turn_complete=True,
             )
 
             async def browser_to_gemini():
@@ -511,6 +520,12 @@ async def gemini_live_proxy(websocket: WebSocket):
                             )
                 except WebSocketDisconnect:
                     pass
+                except Exception as exc:
+                    logger.error("Audio-Input Fehler: %s", exc)
+                    try:
+                        await websocket.send_json({"error": f"Audio-Input: {exc}"})
+                    except Exception:
+                        pass
 
             async def gemini_to_browser():
                 async for response in session.receive():
@@ -528,8 +543,8 @@ async def gemini_live_proxy(websocket: WebSocket):
                                     response={"result": result_text},
                                 )
                             )
-                        await session.send(
-                            input=types.LiveClientToolResponse(function_responses=function_responses)
+                        await session.send_tool_response(
+                            function_responses=function_responses
                         )
 
                     server_content = response.server_content
@@ -983,10 +998,20 @@ HUD_HTML = """<!DOCTYPE html>
         function downsample(buffer, inRate, outRate) {
             if (inRate === outRate) return buffer;
             const ratio = inRate / outRate;
-            const newLen = Math.round(buffer.length / ratio);
+            const newLen = Math.floor(buffer.length / ratio);
             const result = new Float32Array(newLen);
-            for (let i = 0; i < newLen; i++) {
-                result[i] = buffer[Math.round(i * ratio)];
+            let offsetResult = 0;
+            let offsetBuffer = 0;
+            while (offsetResult < result.length) {
+                const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+                let accum = 0, count = 0;
+                for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
+                    accum += buffer[i];
+                    count++;
+                }
+                result[offsetResult] = count > 0 ? accum / count : 0;
+                offsetResult++;
+                offsetBuffer = nextOffsetBuffer;
             }
             return result;
         }
