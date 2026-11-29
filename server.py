@@ -30,14 +30,13 @@ NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
 APP_URL = os.getenv("APP_URL", "").strip().rstrip("/")
 GOOGLE_API_KEY = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 
-# Merkt sich bereits gemeldete Mails/Termine und den letzten Anrufgrund
 LAST_SEEN_MAIL_UID: Optional[str] = None
 NOTIFIED_EVENT_IDS: set[str] = set()
 CURRENT_CALL_CONTEXT: str = "Standard-Anruf oder Morgen-Briefing."
 
 
 # =====================================================================
-# 1. ANRUF-AUSLÖSER (NTFY PUSH + KONTEXT FÜR DAS GESPRÄCH)
+# 1. ANRUF-AUSLOESER (NTFY PUSH + KONTEXT FUER DAS GESPRAECH)
 # =====================================================================
 
 def trigger_jarvis_call(reason: str, title: str = "J.A.R.V.I.S. ruft an...") -> bool:
@@ -49,12 +48,19 @@ def trigger_jarvis_call(reason: str, title: str = "J.A.R.V.I.S. ruft an...") -> 
         return False
 
     call_url = f"{APP_URL}/call?reason={quote(reason)}"
+    safe_title = (
+        title.replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .encode("latin-1", "ignore")
+        .decode("latin-1")
+    )
+
     try:
         requests.post(
             f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=f"{reason} – Tippen zum Abheben.".encode("utf-8"),
+            data=f"{reason} - Tippen zum Abheben.".encode("utf-8"),
             headers={
-                "Title": title,
+                "Title": safe_title,
                 "Priority": "urgent",
                 "Tags": "telephone_receiver",
                 "Click": call_url,
@@ -274,7 +280,7 @@ calendar_service = GoogleCalendarService()
 
 
 # =====================================================================
-# 3. PROAKTIVER HINTERGRUND-WÄCHTER (MAILS & TERMINE)
+# 3. PROAKTIVER HINTERGRUND-WAECHTER (MAILS & TERMINE)
 # =====================================================================
 
 async def jarvis_watcher_loop():
@@ -282,14 +288,12 @@ async def jarvis_watcher_loop():
     global LAST_SEEN_MAIL_UID
     await asyncio.sleep(10)
 
-    # Initialen Mail-Stand merken, damit beim Serverstart keine alte Mail ausgelöst wird
     initial = await asyncio.to_thread(gmail_service.check_newest_email_meta)
     if initial:
         LAST_SEEN_MAIL_UID = initial[0]
 
     while True:
         try:
-            # 1. Neue E-Mails prüfen
             latest = await asyncio.to_thread(gmail_service.check_newest_email_meta)
             if latest:
                 uid, sender, subject = latest
@@ -300,7 +304,6 @@ async def jarvis_watcher_loop():
                 else:
                     LAST_SEEN_MAIL_UID = uid
 
-            # 2. Termine in den nächsten 15 Minuten prüfen
             imminent = await asyncio.to_thread(calendar_service.get_imminent_events, 15)
             for ev in imminent:
                 ev_id = ev.get("id")
@@ -309,12 +312,12 @@ async def jarvis_watcher_loop():
                     title = ev.get("summary", "Termin")
                     dt = datetime.fromisoformat(ev["start"]["dateTime"]).astimezone(LOCAL_TZ)
                     reason = f"Termin-Erinnerung: '{title}' beginnt um {dt.strftime('%H:%M')} Uhr."
-                    await asyncio.to_thread(trigger_jarvis_call, reason, "J.A.R.V.I.S.: Termin in Kürze")
+                    await asyncio.to_thread(trigger_jarvis_call, reason, "J.A.R.V.I.S.: Termin in Kuerze")
 
         except Exception as exc:
             logger.error("Watcher-Loop Fehler: %s", exc)
 
-        await asyncio.sleep(120)  # Alle 2 Minuten prüfen
+        await asyncio.sleep(120)
 
 
 @asynccontextmanager
@@ -328,7 +331,7 @@ app = FastAPI(title="J.A.R.V.I.S. Core", lifespan=lifespan)
 
 
 # =====================================================================
-# 4. GEMINI LIVE TOOL-DEFINITIONEN & AUSFÜHRUNG
+# 4. GEMINI LIVE TOOL-DEFINITIONEN & AUSFUEHRUNG
 # =====================================================================
 
 JARVIS_TOOLS = [
@@ -436,9 +439,9 @@ def trigger_morning_call():
 
 
 @app.get("/call-me")
-def trigger_custom_call(grund: str = Query(default="Ich habe eine wichtige Information für Sie, Sir.")):
+def trigger_custom_call(grund: str = Query(default="Ich habe eine wichtige Information fuer Sie, Sir.")):
     """Manueller oder externer Trigger: Ruft sofort dein Handy an und nennt den übergebenen Grund."""
-    ok = trigger_jarvis_call(reason=grund, title="J.A.R.V.I.S. – Wichtige Meldung")
+    ok = trigger_jarvis_call(reason=grund, title="J.A.R.V.I.S. - Wichtige Meldung")
     return {"status": "Anruf ausgelöst", "grund": grund} if ok else {"error": "NTFY_TOPIC oder APP_URL fehlt"}
 
 
@@ -450,7 +453,6 @@ async def gemini_live_proxy(websocket: WebSocket):
         await websocket.close()
         return
 
-    # Optionalen Anrufgrund aus Query-Parametern lesen
     call_reason = websocket.query_params.get("reason") or CURRENT_CALL_CONTEXT
     now_local = datetime.now(LOCAL_TZ).strftime("%A, %d.%m.%Y, %H:%M Uhr")
 
@@ -942,7 +944,6 @@ HUD_HTML = """<!DOCTYPE html>
         let activeSources = [];
         let isMuted = false;
 
-        // Zeigt den Anrufgrund an, falls über Benachrichtigung geöffnet
         const urlParams = new URLSearchParams(window.location.search);
         const incomingReason = urlParams.get('reason');
         if (incomingReason) {
@@ -961,7 +962,7 @@ HUD_HTML = """<!DOCTYPE html>
             const subEl = document.getElementById('substatus');
             subEl.innerText = 'Sende Push-Anruf an dein Handy...';
             try {
-                const res = await fetch('/call-me?grund=' + encodeURIComponent('Manueller Testanruf von J.A.R.V.I.S. – Alle Systeme laufen optimal.'));
+                const res = await fetch('/call-me?grund=' + encodeURIComponent('Manueller Testanruf von J.A.R.V.I.S. - Alle Systeme laufen optimal.'));
                 const data = await res.json();
                 subEl.innerText = data.status || data.error || 'Signal gesendet.';
             } catch (e) {
