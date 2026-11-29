@@ -415,7 +415,123 @@ def execute_tool_sync(name: str, args: dict) -> str:
 
 
 # =====================================================================
-# 5. FASTAPI ROUTEN & WEBSOCKET PROXY
+# 5. FRISCHE GEMINI LIVE TURN-VERARBEITUNG (KEIN HAENGENBLEIBEN!)
+# =====================================================================
+
+async def run_single_gemini_live_turn(
+    websocket: WebSocket,
+    client: genai.Client,
+    history: list[str],
+    pcm_audio: Optional[bytes] = None,
+    text_prompt: Optional[str] = None,
+) -> None:
+    """Öffnet für jede Sprachrunde eine frische, saubere Live-Session mit Gesprächsverlauf."""
+    now_local = datetime.now(LOCAL_TZ).strftime("%A, %d.%m.%Y, %H:%M Uhr")
+    history_block = (
+        "\nBisheriger Gesprächsverlauf:\n" + "\n".join(history[-6:])
+        if history
+        else ""
+    )
+
+    config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        tools=JARVIS_TOOLS,
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
+            )
+        ),
+        system_instruction=types.Content(
+            parts=[
+                types.Part.from_text(
+                    text=(
+                        f"Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
+                        f"Aktuelles Datum und Uhrzeit in Deutschland (Europe/Berlin): {now_local}. "
+                        "Du hast direkten Zugriff auf die E-Mails (Gmail) und den Google Kalender des Nutzers über deine Tools. "
+                        "Sprich den Nutzer mit 'Sir' an. Antworte direkt, prägnant und natürlich per Sprache."
+                        f"{history_block}"
+                    )
+                )
+            ]
+        ),
+    )
+
+    user_said = ""
+    jarvis_said = ""
+
+    async with client.aio.live.connect(
+        model="gemini-2.5-flash-native-audio-preview-12-2025",
+        config=config,
+    ) as session:
+        if text_prompt:
+            await session.send(input=text_prompt, end_of_turn=True)
+        elif pcm_audio:
+            # 16kHz PCM16 in sauberen 3200-Byte-Blöcken (je 0.1s) senden + 0.6s Stille am Ende
+            chunk_size = 3200
+            for i in range(0, len(pcm_audio), chunk_size):
+                await session.send_realtime_input(
+                    audio=types.Blob(
+                        data=pcm_audio[i : i + chunk_size],
+                        mime_type="audio/pcm;rate=16000",
+                    )
+                )
+            silence_tail = b"\x00" * 19200  # 0.6 Sekunden Stille triggert die natürliche VAD sofort
+            for i in range(0, len(silence_tail), chunk_size):
+                await session.send_realtime_input(
+                    audio=types.Blob(
+                        data=silence_tail[i : i + chunk_size],
+                        mime_type="audio/pcm;rate=16000",
+                    )
+                )
+
+        async for response in session.receive():
+            if response.tool_call:
+                function_responses = []
+                for fc in response.tool_call.function_calls:
+                    await websocket.send_json({"tool": fc.name})
+                    result_text = await asyncio.to_thread(
+                        execute_tool_sync, fc.name, dict(fc.args or {})
+                    )
+                    function_responses.append(
+                        types.FunctionResponse(
+                            id=fc.id,
+                            name=fc.name,
+                            response={"result": result_text},
+                        )
+                    )
+                await session.send_tool_response(function_responses=function_responses)
+
+            server_content = response.server_content
+            if server_content:
+                in_trans = getattr(server_content, "input_transcription", None)
+                if in_trans and getattr(in_trans, "text", None):
+                    user_said += in_trans.text
+                    await websocket.send_json({"user_text": user_said.strip()})
+
+                out_trans = getattr(server_content, "output_transcription", None)
+                if out_trans and getattr(out_trans, "text", None):
+                    jarvis_said += out_trans.text
+
+                if server_content.model_turn:
+                    for part in server_content.model_turn.parts:
+                        if part.inline_data and part.inline_data.data:
+                            b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
+                            await websocket.send_json({"audio": b64_audio})
+
+                if server_content.turn_complete:
+                    await websocket.send_json({"turn_complete": True})
+                    break
+
+    if user_said.strip():
+        history.append(f"Nutzer: {user_said.strip()}")
+    if jarvis_said.strip():
+        history.append(f"J.A.R.V.I.S.: {jarvis_said.strip()}")
+
+
+# =====================================================================
+# 6. FASTAPI ROUTEN & WEBSOCKET PROXY
 # =====================================================================
 
 @app.get("/health")
@@ -452,173 +568,49 @@ async def gemini_live_proxy(websocket: WebSocket):
 
     raw_reason = websocket.query_params.get("reason")
     call_reason = " ".join(raw_reason.split())[:300] if raw_reason else ""
-    now_local = datetime.now(LOCAL_TZ).strftime("%A, %d.%m.%Y, %H:%M Uhr")
 
     client = genai.Client(
         api_key=GOOGLE_API_KEY,
         http_options={"api_version": "v1alpha"},
     )
 
-    extra_context = (
-        f"Der Nutzer hat gerade deinen Anruf wegen folgendem Grund angenommen: '{call_reason}'. "
-        "Beginne das Gespräch sofort, indem du ihn mit 'Sir' ansprichst und ihm diesen Grund mitteilst."
-        if call_reason
-        else "Der Nutzer hat gerade einen Sprachkanal geöffnet. Begrüße ihn kurz mit 'Zu Diensten, Sir' und warte auf seine Fragen."
-    )
-
-    config = types.LiveConnectConfig(
-        response_modalities=["AUDIO"],
-        input_audio_transcription=types.AudioTranscriptionConfig(),
-        # Manuelle Aktivitätssteuerung: Wir sagen Gemini exakt, wann der Nutzer anfängt und aufhört zu reden!
-        realtime_input_config=types.RealtimeInputConfig(
-            automatic_activity_detection=types.AutomaticActivityDetection(
-                disabled=True,
-            )
-        ),
-        tools=JARVIS_TOOLS,
-        speech_config=types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
-            )
-        ),
-        system_instruction=types.Content(
-            parts=[
-                types.Part.from_text(
-                    text=(
-                        f"Du bist J.A.R.V.I.S., ein hochintelligenter, höflicher und leicht britisch-trockener KI-Assistent. "
-                        f"Aktuelles Datum und Uhrzeit in Deutschland (Europe/Berlin): {now_local}. "
-                        f"{extra_context} "
-                        "Du hast direkten Zugriff auf die E-Mails (Gmail) und den Google Kalender des Nutzers über deine Tools. "
-                        "Antworte auf jede Spracheingabe des Nutzers direkt, schlagfertig und prägnant per Sprache."
-                    )
-                )
-            ]
-        ),
-    )
-
-    out_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=40)
-    stop_event = asyncio.Event()
+    history: list[str] = []
+    utterance_buffer = bytearray()
 
     try:
-        async with client.aio.live.connect(
-            model="gemini-2.5-flash-native-audio-preview-12-2025",
-            config=config,
-        ) as session:
-            if call_reason:
-                await session.send(
-                    input=f"Begrüße den Nutzer jetzt sofort und berichte über: {call_reason}",
-                    end_of_turn=True,
-                )
-
-            async def receive_from_browser():
-                try:
-                    while not stop_event.is_set():
-                        msg = await websocket.receive_text()
-                        data = json.loads(msg)
-                        if out_queue.full():
-                            try:
-                                out_queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                pass
-                        out_queue.put_nowait(data)
-                except WebSocketDisconnect:
-                    stop_event.set()
-                except Exception as exc:
-                    logger.debug("Browser-Empfang beendet: %s", exc)
-                    stop_event.set()
-
-            async def send_to_gemini():
-                sent_packets = 0
-                try:
-                    while not stop_event.is_set():
-                        try:
-                            data = await asyncio.wait_for(out_queue.get(), timeout=0.5)
-                        except asyncio.TimeoutError:
-                            continue
-
-                        if data.get("speech_start"):
-                            await session.send_realtime_input(
-                                activity_start=types.ActivityStart()
-                            )
-                        elif data.get("speech_end"):
-                            await session.send_realtime_input(
-                                activity_end=types.ActivityEnd()
-                            )
-                        elif "audio" in data:
-                            pcm_bytes = base64.b64decode(data["audio"])
-                            await session.send_realtime_input(
-                                audio=types.Blob(
-                                    data=pcm_bytes,
-                                    mime_type="audio/pcm;rate=16000",
-                                )
-                            )
-                            sent_packets += 1
-                            if sent_packets % 20 == 0:
-                                await websocket.send_json({"sent_packets": sent_packets})
-                except Exception as exc:
-                    if not stop_event.is_set():
-                        logger.error("Gemini-Stream unterbrochen: %s", exc)
-                        stop_event.set()
-                        try:
-                            await websocket.send_json({"error": f"Audio-Uplink: {exc}"})
-                        except Exception:
-                            pass
-
-            async def gemini_to_browser():
-                user_transcript = ""
-                try:
-                    async for response in session.receive():
-                        if stop_event.is_set():
-                            break
-                        if response.tool_call:
-                            function_responses = []
-                            for fc in response.tool_call.function_calls:
-                                await websocket.send_json({"tool": fc.name})
-                                result_text = await asyncio.to_thread(
-                                    execute_tool_sync, fc.name, dict(fc.args or {})
-                                )
-                                function_responses.append(
-                                    types.FunctionResponse(
-                                        id=fc.id,
-                                        name=fc.name,
-                                        response={"result": result_text},
-                                    )
-                                )
-                            await session.send_tool_response(
-                                function_responses=function_responses
-                            )
-
-                        server_content = response.server_content
-                        if server_content:
-                            in_trans = getattr(server_content, "input_transcription", None)
-                            if in_trans and getattr(in_trans, "text", None):
-                                user_transcript += in_trans.text
-                                await websocket.send_json({"user_text": user_transcript.strip()})
-
-                            if server_content.model_turn:
-                                user_transcript = ""
-                                for part in server_content.model_turn.parts:
-                                    if part.inline_data and part.inline_data.data:
-                                        b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
-                                        await websocket.send_json({"audio": b64_audio})
-
-                            if server_content.turn_complete:
-                                user_transcript = ""
-                                await websocket.send_json({"turn_complete": True})
-                            if server_content.interrupted:
-                                user_transcript = ""
-                                await websocket.send_json({"interrupted": True})
-                except Exception as exc:
-                    if not stop_event.is_set():
-                        logger.error("Gemini-Empfang unterbrochen: %s", exc)
-                        stop_event.set()
-
-            await asyncio.gather(
-                receive_from_browser(),
-                send_to_gemini(),
-                gemini_to_browser(),
-                return_exceptions=True,
+        # Falls über einen eingehenden Push-Anruf geöffnet: direkt loslegen
+        if call_reason:
+            await run_single_gemini_live_turn(
+                websocket=websocket,
+                client=client,
+                history=history,
+                text_prompt=f"Der Nutzer hat deinen Anruf angenommen. Begrüße ihn mit 'Sir' und berichte sofort über: {call_reason}",
             )
+
+        while True:
+            msg = await websocket.receive_text()
+            data = json.loads(msg)
+
+            if data.get("speech_start"):
+                utterance_buffer.clear()
+            elif "audio" in data:
+                utterance_buffer.extend(base64.b64decode(data["audio"]))
+            elif data.get("speech_end"):
+                if len(utterance_buffer) >= 3200:  # Mindestens 0.1 Sekunden Sprache
+                    pcm_payload = bytes(utterance_buffer)
+                    utterance_buffer.clear()
+                    await run_single_gemini_live_turn(
+                        websocket=websocket,
+                        client=client,
+                        history=history,
+                        pcm_audio=pcm_payload,
+                    )
+                else:
+                    utterance_buffer.clear()
+                    await websocket.send_json({"turn_complete": True})
+
+    except WebSocketDisconnect:
+        pass
     except Exception as e:
         logger.exception("WebSocket-Sitzung beendet")
         try:
@@ -628,7 +620,7 @@ async def gemini_live_proxy(websocket: WebSocket):
 
 
 # =====================================================================
-# 6. STARK INDUSTRIES / J.A.R.V.I.S. HOLOGRAMM HUD
+# 7. STARK INDUSTRIES / J.A.R.V.I.S. HOLOGRAMM HUD
 # =====================================================================
 
 HUD_HTML = """<!DOCTYPE html>
@@ -1045,13 +1037,14 @@ HUD_HTML = """<!DOCTYPE html>
         let activeSources = [];
         let isMuted = false;
         let isJarvisSpeaking = false;
-        let serverAckPackets = 0;
+        let isProcessingTurn = false;
+        let turnCount = 0;
 
-        // Client-VAD (Sprach-Start & Sprach-Ende exakt erkennen)
         let isUserSpeaking = false;
         let lastVoiceTimestamp = 0;
+        let preRollBuffer = [];
         const VOICE_THRESHOLD = 0.018;
-        const SILENCE_COMMIT_MS = 1100;
+        const SILENCE_COMMIT_MS = 1000;
 
         const urlParams = new URLSearchParams(window.location.search);
         const incomingReason = urlParams.get('reason');
@@ -1136,6 +1129,7 @@ HUD_HTML = """<!DOCTYPE html>
             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
             activeSources = [];
             isJarvisSpeaking = false;
+            isProcessingTurn = false;
             isUserSpeaking = false;
             document.getElementById('reactor').classList.remove('speaking', 'tool-active', 'listening-voice');
             document.getElementById('user-transcript').classList.add('hidden');
@@ -1187,7 +1181,9 @@ HUD_HTML = """<!DOCTYPE html>
                     setTimeout(() => {
                         if (activeSources.length === 0) {
                             isJarvisSpeaking = false;
+                            isProcessingTurn = false;
                             isUserSpeaking = false;
+                            preRollBuffer = [];
                             document.getElementById('reactor').classList.remove('speaking');
                             document.getElementById('status').innerText = 'J.A.R.V.I.S. HÖRT ZU';
                             document.getElementById('substatus').innerText = 'Sprechen Sie jetzt...';
@@ -1238,7 +1234,7 @@ HUD_HTML = """<!DOCTYPE html>
                     const silentGain = micCtx.createGain();
                     silentGain.gain.value = 0;
 
-                    let sentChunks = 0;
+                    let frameCounter = 0;
                     processor.onaudioprocess = (e) => {
                         if (ws.readyState !== WebSocket.OPEN || isMuted) return;
                         const input = e.inputBuffer.getChannelData(0);
@@ -1248,7 +1244,15 @@ HUD_HTML = """<!DOCTYPE html>
                         const rms = Math.sqrt(sum / input.length);
                         const nowMs = performance.now();
 
-                        if (!isJarvisSpeaking) {
+                        const down = downsample(input, micCtx.sampleRate, 16000);
+                        const pcm16 = floatTo16BitPCM(down);
+                        const b64Chunk = uint8ToBase64(pcm16);
+
+                        // Kleinen Vorlauf-Puffer (ca. 0.3s) behalten, damit das erste Wort nicht abgeschnitten wird
+                        preRollBuffer.push(b64Chunk);
+                        if (preRollBuffer.length > 3) preRollBuffer.shift();
+
+                        if (!isJarvisSpeaking && !isProcessingTurn) {
                             if (rms > VOICE_THRESHOLD) {
                                 lastVoiceTimestamp = nowMs;
                                 if (!isUserSpeaking) {
@@ -1256,25 +1260,31 @@ HUD_HTML = """<!DOCTYPE html>
                                     transcriptEl.innerText = 'Höre zu…';
                                     document.getElementById('reactor').classList.add('listening-voice');
                                     ws.send(JSON.stringify({ speech_start: true }));
+                                    for (const pre of preRollBuffer) {
+                                        ws.send(JSON.stringify({ audio: pre }));
+                                    }
+                                    preRollBuffer = [];
+                                } else {
+                                    ws.send(JSON.stringify({ audio: b64Chunk }));
                                 }
-                            } else if (isUserSpeaking && (nowMs - lastVoiceTimestamp > SILENCE_COMMIT_MS)) {
-                                isUserSpeaking = false;
-                                document.getElementById('reactor').classList.remove('listening-voice');
-                                statusEl.innerText = 'DENKE NACH...';
-                                ws.send(JSON.stringify({ speech_end: true }));
-                            }
-
-                            if (isUserSpeaking) {
-                                const down = downsample(input, micCtx.sampleRate, 16000);
-                                const pcm16 = floatTo16BitPCM(down);
-                                ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
+                            } else if (isUserSpeaking) {
+                                ws.send(JSON.stringify({ audio: b64Chunk }));
+                                if (nowMs - lastVoiceTimestamp > SILENCE_COMMIT_MS) {
+                                    isUserSpeaking = false;
+                                    isProcessingTurn = true;
+                                    turnCount++;
+                                    document.getElementById('reactor').classList.remove('listening-voice');
+                                    statusEl.innerText = 'DENKE NACH...';
+                                    subEl.innerText = 'Verarbeite Spracheingabe...';
+                                    ws.send(JSON.stringify({ speech_end: true }));
+                                }
                             }
                         }
 
-                        sentChunks++;
-                        if (sentChunks % 4 === 0) {
-                            const level = isJarvisSpeaking ? 0 : Math.min(100, Math.round(rms * 500));
-                            debugEl.innerText = `MIC: ${level}% // UPLINK: ${serverAckPackets}`;
+                        frameCounter++;
+                        if (frameCounter % 4 === 0) {
+                            const level = (isJarvisSpeaking || isProcessingTurn) ? 0 : Math.min(100, Math.round(rms * 500));
+                            debugEl.innerText = `MIC: ${level}% // RUNDE: ${turnCount}`;
                         }
                     };
 
@@ -1285,9 +1295,7 @@ HUD_HTML = """<!DOCTYPE html>
 
                 ws.onmessage = async (event) => {
                     const data = JSON.parse(event.data);
-                    if (data.sent_packets) {
-                        serverAckPackets = data.sent_packets;
-                    } else if (data.user_text) {
+                    if (data.user_text) {
                         transcriptEl.innerText = `Du: „${data.user_text}“`;
                     } else if (data.audio) {
                         document.getElementById('reactor').classList.remove('tool-active');
@@ -1304,15 +1312,18 @@ HUD_HTML = """<!DOCTYPE html>
                         } else {
                             document.getElementById('badge-cal').classList.add('highlight');
                         }
-                    } else if (data.interrupted) {
-                        activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
-                        activeSources = [];
-                        nextPlayTime = 0;
-                        isJarvisSpeaking = false;
-                        document.getElementById('reactor').classList.remove('speaking');
-                        statusEl.innerText = 'J.A.R.V.I.S. HÖRT ZU';
-                        subEl.innerText = 'Sprechen Sie jetzt...';
+                    } else if (data.turn_complete) {
+                        // Falls Gemini ohne Audio geantwortet hat, Status sofort wieder freigeben
+                        if (activeSources.length === 0) {
+                            isJarvisSpeaking = false;
+                            isProcessingTurn = false;
+                            isUserSpeaking = false;
+                            document.getElementById('reactor').classList.remove('speaking');
+                            statusEl.innerText = 'J.A.R.V.I.S. HÖRT ZU';
+                            subEl.innerText = 'Sprechen Sie jetzt...';
+                        }
                     } else if (data.error) {
+                        isProcessingTurn = false;
                         statusEl.innerText = 'SYSTEMFEHLER';
                         subEl.innerText = data.error;
                         debugEl.innerText = data.error;
