@@ -20,7 +20,6 @@ from google import genai
 from google.genai import types
 from google.oauth2 import service_account
 from googleapiclient.discovery import Resource, build
-from googleapiclient.errors import HttpError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("jarvis")
@@ -367,15 +366,17 @@ async def gemini_live_proxy(websocket: WebSocket):
                         data = json.loads(msg)
                         if "audio" in data:
                             pcm_bytes = base64.b64decode(data["audio"])
-                            await session.send(
-                                input={"data": pcm_bytes, "mime_type": "audio/pcm;rate=16000"}
+                            await session.send_realtime_input(
+                                audio=types.Blob(
+                                    data=pcm_bytes,
+                                    mime_type="audio/pcm;rate=16000",
+                                )
                             )
                 except WebSocketDisconnect:
                     pass
 
             async def gemini_to_browser():
                 async for response in session.receive():
-                    # Tool-Aufrufe (Gmail / Kalender) verarbeiten
                     if response.tool_call:
                         function_responses = []
                         for fc in response.tool_call.function_calls:
@@ -462,7 +463,6 @@ HUD_HTML = """<!DOCTYPE html>
             padding: 16px;
         }
 
-        /* Corner HUD Brackets */
         .hud-frame {
             position: fixed;
             inset: 10px;
@@ -481,7 +481,6 @@ HUD_HTML = """<!DOCTYPE html>
         .hud-frame::before { top: -1px; left: -1px; border-width: 2px 0 0 2px; }
         .hud-frame::after { bottom: -1px; right: -1px; border-width: 0 2px 2px 0; }
 
-        /* Top Telemetry Bar */
         header {
             display: flex;
             justify-content: space-between;
@@ -539,7 +538,6 @@ HUD_HTML = """<!DOCTYPE html>
             animation: blink 1.6s infinite;
         }
 
-        /* Center Arc Reactor Visualizer */
         main {
             flex: 1;
             display: flex;
@@ -652,7 +650,6 @@ HUD_HTML = """<!DOCTYPE html>
             min-height: 22px;
         }
 
-        /* Module Badges */
         .modules {
             display: flex;
             gap: 10px;
@@ -677,7 +674,6 @@ HUD_HTML = """<!DOCTYPE html>
             box-shadow: 0 0 12px rgba(255, 157, 0, 0.35);
         }
 
-        /* Bottom Control Deck */
         footer {
             display: flex;
             flex-direction: column;
@@ -817,7 +813,6 @@ HUD_HTML = """<!DOCTYPE html>
         let chunkCount = 0;
         let isMuted = false;
 
-        // Live Clock
         function updateClock() {
             const now = new Date();
             document.getElementById('clock').innerText = now.toLocaleTimeString('de-DE');
@@ -949,15 +944,32 @@ HUD_HTML = """<!DOCTYPE html>
 
                     const micSource = audioCtx.createMediaStreamSource(mediaStream);
                     const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+                    const silentGain = audioCtx.createGain();
+                    silentGain.gain.value = 0;
+
+                    let sentChunks = 0;
                     processor.onaudioprocess = (e) => {
                         if (ws.readyState !== WebSocket.OPEN || isMuted) return;
                         const input = e.inputBuffer.getChannelData(0);
+
+                        let sum = 0;
+                        for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+                        const rms = Math.sqrt(sum / input.length);
+
                         const down = downsample(input, audioCtx.sampleRate, 16000);
                         const pcm16 = floatTo16BitPCM(down);
                         ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
+
+                        sentChunks++;
+                        if (sentChunks % 5 === 0) {
+                            const level = Math.min(100, Math.round(rms * 400));
+                            debugEl.innerText = `MIC-PEGEL: ${level}% // RATE: ${audioCtx.sampleRate}HZ`;
+                        }
                     };
+
                     micSource.connect(processor);
-                    processor.connect(audioCtx.destination);
+                    processor.connect(silentGain);
+                    silentGain.connect(audioCtx.destination);
                 };
 
                 ws.onmessage = async (event) => {
