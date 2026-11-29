@@ -118,7 +118,6 @@ class GmailService:
                 pass
 
     def check_newest_email_meta(self) -> Optional[tuple[str, str, str]]:
-        """Gibt (uid, sender, subject) der neuesten E-Mail zurück."""
         if not self.is_configured:
             return None
         try:
@@ -213,7 +212,6 @@ class GoogleCalendarService:
         return "Unbekannte Zeit"
 
     def get_imminent_events(self, minutes_ahead: int = 15) -> list[dict]:
-        """Findet Termine, die in den nächsten X Minuten starten."""
         try:
             service = self._get_client()
             now = datetime.now(timezone.utc)
@@ -285,7 +283,6 @@ calendar_service = GoogleCalendarService()
 # =====================================================================
 
 async def jarvis_watcher_loop():
-    """Überwacht im Hintergrund neue E-Mails und bevorstehende Termine."""
     global LAST_SEEN_MAIL_UID
     await asyncio.sleep(10)
 
@@ -441,7 +438,6 @@ def trigger_morning_call():
 
 @app.get("/call-me")
 def trigger_custom_call(grund: str = Query(default="Ich habe eine wichtige Information fuer Sie, Sir.")):
-    """Manueller oder externer Trigger: Ruft sofort dein Handy an und nennt den übergebenen Grund."""
     ok = trigger_jarvis_call(reason=grund, title="J.A.R.V.I.S. - Wichtige Meldung")
     return {"status": "Anruf ausgelöst", "grund": grund} if ok else {"error": "NTFY_TOPIC oder APP_URL fehlt"}
 
@@ -488,6 +484,9 @@ async def gemini_live_proxy(websocket: WebSocket):
         ),
     )
 
+    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=25)
+    stop_event = asyncio.Event()
+
     try:
         async with client.aio.live.connect(
             model="gemini-2.5-flash-native-audio-preview-12-2025",
@@ -505,60 +504,91 @@ async def gemini_live_proxy(websocket: WebSocket):
                 turn_complete=True,
             )
 
-            async def browser_to_gemini():
+            async def receive_from_browser():
                 try:
-                    while True:
+                    while not stop_event.is_set():
                         msg = await websocket.receive_text()
                         data = json.loads(msg)
                         if "audio" in data:
                             pcm_bytes = base64.b64decode(data["audio"])
-                            await session.send_realtime_input(
-                                audio=types.Blob(
-                                    data=pcm_bytes,
-                                    mime_type="audio/pcm;rate=16000",
-                                )
-                            )
+                            if audio_queue.full():
+                                try:
+                                    audio_queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    pass
+                            audio_queue.put_nowait(pcm_bytes)
                 except WebSocketDisconnect:
-                    pass
+                    stop_event.set()
                 except Exception as exc:
-                    logger.error("Audio-Input Fehler: %s", exc)
-                    try:
-                        await websocket.send_json({"error": f"Audio-Input: {exc}"})
-                    except Exception:
-                        pass
+                    logger.debug("Browser-Empfang beendet: %s", exc)
+                    stop_event.set()
+
+            async def send_audio_to_gemini():
+                try:
+                    while not stop_event.is_set():
+                        try:
+                            pcm_bytes = await asyncio.wait_for(audio_queue.get(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        await session.send_realtime_input(
+                            audio=types.Blob(
+                                data=pcm_bytes,
+                                mime_type="audio/pcm;rate=16000",
+                            )
+                        )
+                except Exception as exc:
+                    if not stop_event.is_set():
+                        logger.error("Gemini-Audio-Stream unterbrochen: %s", exc)
+                        stop_event.set()
+                        try:
+                            await websocket.send_json({"error": "Verbindung zu J.A.R.V.I.S. unterbrochen – bitte neu verbinden."})
+                        except Exception:
+                            pass
 
             async def gemini_to_browser():
-                async for response in session.receive():
-                    if response.tool_call:
-                        function_responses = []
-                        for fc in response.tool_call.function_calls:
-                            await websocket.send_json({"tool": fc.name})
-                            result_text = await asyncio.to_thread(
-                                execute_tool_sync, fc.name, dict(fc.args or {})
-                            )
-                            function_responses.append(
-                                types.FunctionResponse(
-                                    id=fc.id,
-                                    name=fc.name,
-                                    response={"result": result_text},
+                try:
+                    async for response in session.receive():
+                        if stop_event.is_set():
+                            break
+                        if response.tool_call:
+                            function_responses = []
+                            for fc in response.tool_call.function_calls:
+                                await websocket.send_json({"tool": fc.name})
+                                result_text = await asyncio.to_thread(
+                                    execute_tool_sync, fc.name, dict(fc.args or {})
                                 )
+                                function_responses.append(
+                                    types.FunctionResponse(
+                                        id=fc.id,
+                                        name=fc.name,
+                                        response={"result": result_text},
+                                    )
+                                )
+                            await session.send_tool_response(
+                                function_responses=function_responses
                             )
-                        await session.send_tool_response(
-                            function_responses=function_responses
-                        )
 
-                    server_content = response.server_content
-                    if server_content and server_content.model_turn:
-                        for part in server_content.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
-                                await websocket.send_json({"audio": b64_audio})
-                    if server_content and server_content.turn_complete:
-                        await websocket.send_json({"turn_complete": True})
-                    if server_content and server_content.interrupted:
-                        await websocket.send_json({"interrupted": True})
+                        server_content = response.server_content
+                        if server_content and server_content.model_turn:
+                            for part in server_content.model_turn.parts:
+                                if part.inline_data and part.inline_data.data:
+                                    b64_audio = base64.b64encode(part.inline_data.data).decode("ascii")
+                                    await websocket.send_json({"audio": b64_audio})
+                        if server_content and server_content.turn_complete:
+                            await websocket.send_json({"turn_complete": True})
+                        if server_content and server_content.interrupted:
+                            await websocket.send_json({"interrupted": True})
+                except Exception as exc:
+                    if not stop_event.is_set():
+                        logger.error("Gemini-Empfang unterbrochen: %s", exc)
+                        stop_event.set()
 
-            await asyncio.gather(browser_to_gemini(), gemini_to_browser())
+            await asyncio.gather(
+                receive_from_browser(),
+                send_audio_to_gemini(),
+                gemini_to_browser(),
+                return_exceptions=True,
+            )
     except Exception as e:
         logger.exception("WebSocket-Sitzung beendet")
         try:
@@ -1119,7 +1149,7 @@ HUD_HTML = """<!DOCTYPE html>
                     document.getElementById('conn-badge').innerText = 'LIVE';
 
                     const micSource = audioCtx.createMediaStreamSource(mediaStream);
-                    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+                    const processor = audioCtx.createScriptProcessor(8192, 1, 1);
                     const silentGain = audioCtx.createGain();
                     silentGain.gain.value = 0;
 
@@ -1137,7 +1167,7 @@ HUD_HTML = """<!DOCTYPE html>
                         ws.send(JSON.stringify({ audio: uint8ToBase64(pcm16) }));
 
                         sentChunks++;
-                        if (sentChunks % 5 === 0) {
+                        if (sentChunks % 3 === 0) {
                             const level = Math.min(100, Math.round(rms * 400));
                             debugEl.innerText = `MIC-PEGEL: ${level}% // RATE: ${audioCtx.sampleRate}HZ`;
                         }
@@ -1182,6 +1212,8 @@ HUD_HTML = """<!DOCTYPE html>
                 ws.onclose = () => {
                     document.getElementById('conn-badge').innerText = 'GETRENNT';
                     statusEl.innerText = 'VERBINDUNG BEENDET';
+                    document.getElementById('active-controls').classList.add('hidden');
+                    document.getElementById('start-controls').classList.remove('hidden');
                 };
             } catch (err) {
                 statusEl.innerText = 'VERBINDUNGSFEHLER';
