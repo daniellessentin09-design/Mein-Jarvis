@@ -477,14 +477,15 @@ async def gemini_live_proxy(websocket: WebSocket):
                         "Du hast direkten Zugriff auf die E-Mails (Gmail) und den Google Kalender des Nutzers über deine Tools. "
                         "Wenn der Anruf beginnt, sprich den Nutzer direkt mit 'Sir' an und berichte ihm sofort vom aktuellen Anrufgrund "
                         "(nutze bei einem Morgen-Briefing oder wenn nötig sofort deine Tools 'get_upcoming_events' und 'get_recent_emails'). "
-                        "Halte deine Antworten prägnant, klar und gesprächig."
+                        "Antworte danach auf jede Frage des Nutzers direkt per Sprache. Halte deine Antworten prägnant und gesprächig."
                     )
                 )
             ]
         ),
     )
 
-    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=25)
+    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=20)
+    text_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=10)
     stop_event = asyncio.Event()
 
     try:
@@ -509,7 +510,9 @@ async def gemini_live_proxy(websocket: WebSocket):
                     while not stop_event.is_set():
                         msg = await websocket.receive_text()
                         data = json.loads(msg)
-                        if "audio" in data:
+                        if "text" in data and data["text"].strip():
+                            text_queue.put_nowait(data["text"].strip())
+                        elif "audio" in data:
                             pcm_bytes = base64.b64decode(data["audio"])
                             if audio_queue.full():
                                 try:
@@ -523,13 +526,27 @@ async def gemini_live_proxy(websocket: WebSocket):
                     logger.debug("Browser-Empfang beendet: %s", exc)
                     stop_event.set()
 
-            async def send_audio_to_gemini():
+            async def send_to_gemini():
                 try:
                     while not stop_event.is_set():
+                        # 1. Erkannte Sprache als Text-Turn bevorzugt senden (garantiert Antwort!)
+                        if not text_queue.empty():
+                            spoken_text = text_queue.get_nowait()
+                            await session.send_client_content(
+                                turns=types.Content(
+                                    role="user",
+                                    parts=[types.Part.from_text(text=spoken_text)],
+                                ),
+                                turn_complete=True,
+                            )
+                            continue
+
+                        # 2. Live-Audio-Chunks streamen
                         try:
-                            pcm_bytes = await asyncio.wait_for(audio_queue.get(), timeout=1.0)
+                            pcm_bytes = await asyncio.wait_for(audio_queue.get(), timeout=0.15)
                         except asyncio.TimeoutError:
                             continue
+
                         await session.send_realtime_input(
                             audio=types.Blob(
                                 data=pcm_bytes,
@@ -538,10 +555,10 @@ async def gemini_live_proxy(websocket: WebSocket):
                         )
                 except Exception as exc:
                     if not stop_event.is_set():
-                        logger.error("Gemini-Audio-Stream unterbrochen: %s", exc)
+                        logger.error("Gemini-Stream unterbrochen: %s", exc)
                         stop_event.set()
                         try:
-                            await websocket.send_json({"error": "Verbindung zu J.A.R.V.I.S. unterbrochen – bitte neu verbinden."})
+                            await websocket.send_json({"error": "Verbindung unterbrochen – bitte neu verbinden."})
                         except Exception:
                             pass
 
@@ -585,7 +602,7 @@ async def gemini_live_proxy(websocket: WebSocket):
 
             await asyncio.gather(
                 receive_from_browser(),
-                send_audio_to_gemini(),
+                send_to_gemini(),
                 gemini_to_browser(),
                 return_exceptions=True,
             )
@@ -728,13 +745,13 @@ HUD_HTML = """<!DOCTYPE html>
             justify-content: center;
             position: relative;
             z-index: 2;
-            gap: 20px;
+            gap: 16px;
         }
 
         .reactor-wrapper {
             position: relative;
-            width: 240px;
-            height: 240px;
+            width: 220px;
+            height: 220px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -748,15 +765,15 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         .ring-1 {
-            width: 236px;
-            height: 236px;
+            width: 216px;
+            height: 216px;
             border: 2px dashed rgba(0, 240, 255, 0.35);
             animation: spinCW 26s linear infinite;
         }
 
         .ring-2 {
-            width: 200px;
-            height: 200px;
+            width: 184px;
+            height: 184px;
             border-top: 3px solid var(--cyan);
             border-bottom: 3px solid var(--cyan);
             border-left: 3px solid transparent;
@@ -766,15 +783,15 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         .ring-3 {
-            width: 164px;
-            height: 164px;
+            width: 150px;
+            height: 150px;
             border: 1px dotted rgba(0, 240, 255, 0.55);
             animation: spinCW 18s linear infinite;
         }
 
         .reactor-core {
-            width: 116px;
-            height: 116px;
+            width: 106px;
+            height: 106px;
             border-radius: 50%;
             background: radial-gradient(circle, #e8ffff 0%, #00f0ff 32%, #004e7c 75%, #021324 100%);
             box-shadow:
@@ -803,7 +820,7 @@ HUD_HTML = """<!DOCTYPE html>
 
         .core-label {
             font-family: 'Orbitron', sans-serif;
-            font-size: 0.72rem;
+            font-size: 0.7rem;
             font-weight: 800;
             letter-spacing: 2px;
             color: #02111f;
@@ -812,24 +829,43 @@ HUD_HTML = """<!DOCTYPE html>
 
         .status-box {
             text-align: center;
-            max-width: 420px;
+            max-width: 440px;
+            padding: 0 10px;
         }
 
         #status {
             font-family: 'Orbitron', sans-serif;
-            font-size: 1.05rem;
+            font-size: 1rem;
             font-weight: 600;
             letter-spacing: 2px;
             text-transform: uppercase;
             text-shadow: 0 0 12px var(--cyan-glow);
-            margin-bottom: 6px;
+            margin-bottom: 4px;
         }
 
         #substatus {
-            font-size: 0.92rem;
+            font-size: 0.9rem;
             color: rgba(160, 235, 255, 0.85);
-            letter-spacing: 0.6px;
-            min-height: 22px;
+            letter-spacing: 0.5px;
+            min-height: 20px;
+        }
+
+        /* Kleine Live-Untertitel-Box für deine erkannte Sprache */
+        #user-transcript {
+            margin-top: 8px;
+            padding: 5px 12px;
+            font-size: 0.78rem;
+            line-height: 1.35;
+            color: #b8f7ff;
+            background: rgba(0, 240, 255, 0.07);
+            border-left: 2px solid var(--cyan);
+            border-radius: 2px;
+            min-height: 26px;
+            max-width: 390px;
+            margin-left: auto;
+            margin-right: auto;
+            opacity: 0.85;
+            font-style: italic;
         }
 
         .modules {
@@ -840,8 +876,8 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         .mod-badge {
-            padding: 5px 10px;
-            font-size: 0.72rem;
+            padding: 4px 10px;
+            font-size: 0.7rem;
             font-weight: 600;
             letter-spacing: 1.4px;
             text-transform: uppercase;
@@ -920,7 +956,7 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         #debug {
-            font-size: 0.72rem;
+            font-size: 0.7rem;
             letter-spacing: 1px;
             color: rgba(122, 185, 210, 0.75);
             text-align: center;
@@ -960,6 +996,7 @@ HUD_HTML = """<!DOCTYPE html>
         <div class="status-box">
             <div id="status">SYSTEM BEREIT</div>
             <div id="substatus">Tippen Sie auf „Abheben / Verbinden“, um den Sprachkanal zu öffnen.</div>
+            <div id="user-transcript" class="hidden">Spracherkennung bereit...</div>
         </div>
 
         <div class="modules">
@@ -985,6 +1022,7 @@ HUD_HTML = """<!DOCTYPE html>
         let audioCtx;
         let ws;
         let mediaStream;
+        let recognition;
         let nextPlayTime = 0;
         let activeSources = [];
         let isMuted = false;
@@ -1054,6 +1092,60 @@ HUD_HTML = """<!DOCTYPE html>
             return btoa(binary);
         }
 
+        function startSpeechTranscript() {
+            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+            const transcriptEl = document.getElementById('user-transcript');
+            transcriptEl.classList.remove('hidden');
+
+            if (!SpeechRec) {
+                transcriptEl.innerText = 'Live-Untertitel auf diesem Browser nicht verfügbar.';
+                return;
+            }
+
+            recognition = new SpeechRec();
+            recognition.lang = 'de-DE';
+            recognition.continuous = true;
+            recognition.interimResults = true;
+
+            recognition.onresult = (event) => {
+                if (isMuted) return;
+                let interim = '';
+                let finalChunk = '';
+
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    const txt = event.results[i][0].transcript;
+                    if (event.results[i].isFinal) {
+                        finalChunk += txt;
+                    } else {
+                        interim += txt;
+                    }
+                }
+
+                if (interim) {
+                    transcriptEl.innerText = `Du: „${interim}…“`;
+                }
+                if (finalChunk.trim()) {
+                    const cleanText = finalChunk.trim();
+                    transcriptEl.innerText = `Du: „${cleanText}“`;
+                    // Schickt den erkannten Satz an J.A.R.V.I.S., falls er gerade nicht selbst spricht
+                    if (ws && ws.readyState === WebSocket.OPEN && activeSources.length === 0) {
+                        ws.send(JSON.stringify({ text: cleanText }));
+                        document.getElementById('status').innerText = 'VERARBEITE...';
+                    }
+                }
+            };
+
+            recognition.onerror = () => {};
+            recognition.onend = () => {
+                // Automatisch weiterlauschen, solange der Anruf aktiv ist
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    try { recognition.start(); } catch (_) {}
+                }
+            };
+
+            try { recognition.start(); } catch (_) {}
+        }
+
         function toggleMute() {
             isMuted = !isMuted;
             const btn = document.getElementById('btn-mute');
@@ -1062,11 +1154,13 @@ HUD_HTML = """<!DOCTYPE html>
         }
 
         function endCall() {
+            if (recognition) { try { recognition.stop(); } catch (_) {} }
             if (ws) ws.close();
             if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
             activeSources.forEach(s => { try { s.stop(); } catch (_) {} });
             activeSources = [];
             document.getElementById('reactor').classList.remove('speaking', 'tool-active');
+            document.getElementById('user-transcript').classList.add('hidden');
             document.getElementById('status').innerText = 'VERBINDUNG GETRENNT';
             document.getElementById('substatus').innerText = 'Sprachkanal geschlossen.';
             document.getElementById('conn-badge').innerText = 'OFFLINE';
@@ -1148,6 +1242,8 @@ HUD_HTML = """<!DOCTYPE html>
                     subEl.innerText = 'J.A.R.V.I.S. ist bereit.';
                     document.getElementById('conn-badge').innerText = 'LIVE';
 
+                    startSpeechTranscript();
+
                     const micSource = audioCtx.createMediaStreamSource(mediaStream);
                     const processor = audioCtx.createScriptProcessor(8192, 1, 1);
                     const silentGain = audioCtx.createGain();
@@ -1210,6 +1306,7 @@ HUD_HTML = """<!DOCTYPE html>
                 };
 
                 ws.onclose = () => {
+                    if (recognition) { try { recognition.stop(); } catch (_) {} }
                     document.getElementById('conn-badge').innerText = 'GETRENNT';
                     statusEl.innerText = 'VERBINDUNG BEENDET';
                     document.getElementById('active-controls').classList.add('hidden');
